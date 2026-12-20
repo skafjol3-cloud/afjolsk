@@ -1,0 +1,6 @@
+{
+  "name": "BanglaExamPreparation",
+  "description": "Official Android app for BanglaExamPreparation.in with secure access to live mock tests, courses, notes, student account, and verified checkout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

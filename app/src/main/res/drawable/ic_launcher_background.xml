@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep midnight navy with restrained diagonal teal gradient -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108">
+                <item android:offset="0.0" android:color="#FF0E1A2B" />
+                <item android:offset="0.58" android:color="#FF152B3E" />
+                <item android:offset="1.0" android:color="#FF0F5E5C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Restrained luminous teal ambient sheen behind the mark -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="76"
+                android:centerY="28"
+                android:gradientRadius="62">
+                <item android:offset="0.0" android:color="#2E14B8A6" />
+                <item android:offset="1.0" android:color="#0014B8A6" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

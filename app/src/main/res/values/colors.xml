@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bep_navy">#FF1F2937</color>
+    <color name="bep_navy_icon_bg">#FF0E1A2B</color>
+    <color name="bep_teal">#FF0F766E</color>
+    <color name="bep_teal_light">#FF14B8A6</color>
+    <color name="bep_surface">#FFFFFFFF</color>
+    <color name="bep_slate">#FF475569</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

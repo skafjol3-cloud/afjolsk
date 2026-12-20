@@ -15,18 +15,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK platform
         run: |
           set +e
-          yes | sdkmanager --licenses > /dev/null 2>&1
-          sdkmanager "platforms;android-37" "build-tools;37.0.0"
-          if [ $? -ne 0 ]; then
+          export SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER=$(command -v sdkmanager)
+          echo "sdkmanager: $SDKMANAGER"
+          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1
+          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0"
+          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
             echo "Platform 37 not available, falling back to 36"
-            sdkmanager "platforms;android-36" "build-tools;36.0.0" || exit 1
+            "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
             sed -i 's/release(37)/release(36)/; s/targetSdk = 37/targetSdk = 36/' app/build.gradle.kts
           fi
           ls "$ANDROID_HOME/platforms"
+          grep -E 'compileSdk|targetSdk' app/build.gradle.kts
       - name: Generate debug keystore
         run: keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
       - name: Build debug APK and AAB

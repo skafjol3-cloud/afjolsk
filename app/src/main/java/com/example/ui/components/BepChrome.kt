@@ -22,18 +22,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.School
+import androidx.compose.material.icons.outlined.Newspaper
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.ContactSupport
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Newspaper
 import androidx.compose.material.icons.rounded.Policy
 import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.School
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -291,25 +291,28 @@ fun BepBottomNavBar(
       )
 
       NavigationBarItem(
-        selected = activeTab == BepTab.COURSES,
-        onClick = { onSelectTab(BepTab.COURSES) },
+        selected = activeTab == BepTab.RECENT_NEWS,
+        onClick = { onSelectTab(BepTab.RECENT_NEWS) },
         icon = {
           Icon(
             imageVector =
-              if (activeTab == BepTab.COURSES) Icons.Rounded.School else Icons.Outlined.School,
-            contentDescription = stringResource(R.string.nav_courses),
+              if (activeTab == BepTab.RECENT_NEWS) Icons.Rounded.Newspaper
+              else Icons.Outlined.Newspaper,
+            contentDescription = stringResource(R.string.nav_recent_news),
           )
         },
         label = {
           Text(
-            text = stringResource(R.string.nav_courses),
+            text = stringResource(R.string.nav_recent_news),
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             fontWeight =
-              if (activeTab == BepTab.COURSES) FontWeight.SemiBold else FontWeight.Medium,
+              if (activeTab == BepTab.RECENT_NEWS) FontWeight.SemiBold else FontWeight.Medium,
           )
         },
         colors = colors,
-        modifier = Modifier.testTag("nav_item_courses"),
+        modifier = Modifier.testTag("nav_item_recent_news"),
       )
 
       NavigationBarItem(

@@ -52,6 +52,12 @@ class BepWebViewController(
   private val pendingStyleRunnables = mutableListOf<Runnable>()
   private var authSyncRunnable: Runnable? = null
   private var isPollingAuthState = false
+  private var razorpayPollRunnable: Runnable? = null
+  private var isPollingRazorpay = false
+  private var checkoutTimeoutRunnable: Runnable? = null
+  private var checkoutPollRunnable: Runnable? = null
+  private var isPollingCheckout = false
+  private var recentNewsArticleUrl: String? = null
 
   private val offlineErrorCodes =
     setOf(
@@ -117,7 +123,9 @@ class BepWebViewController(
 
       val cookieManager = CookieManager.getInstance()
       cookieManager.setAcceptCookie(true)
-      cookieManager.setAcceptThirdPartyCookies(this, false)
+      // Required for Razorpay's embedded cross-origin checkout iframe (api.razorpay.com / checkout.razorpay.com);
+      // optional ad/analytics trackers remain blocked by AdTrackerBlocklist.
+      cookieManager.setAcceptThirdPartyCookies(this, true)
 
       settings.apply {
         // JavaScript enabled strictly for the trusted first-party HTTPS website
@@ -193,6 +201,11 @@ class BepWebViewController(
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val rawUrl = request.url?.toString()
         if (!request.isForMainFrame) {
+          val normalizedLower = rawUrl?.trim()?.lowercase().orEmpty()
+          // Allow safe internal blank/srcdoc iframe navigations used by Razorpay checkout.
+          if (normalizedLower == "about:blank" || normalizedLower == "about:srcdoc") {
+            return false
+          }
           val action = UrlPolicy.classify(rawUrl)
           return when (action) {
             is UrlPolicy.UrlAction.ConfirmExternalPayment -> {
@@ -214,13 +227,23 @@ class BepWebViewController(
         super.onPageStarted(view, url, favicon)
         cancelPendingAutoLogin()
         cancelPendingStylePasses()
+        stopRazorpayPolling()
+        val prevUrl = viewModel.uiState.value.currentUrl
+        val armed = viewModel.onPotentialBepPayNavigation(url, prevUrl)
         viewModel.onPageStarted(url)
+        if (armed) {
+          scheduleCheckoutTransitionTimeout(view)
+          startCheckoutTransitionPolling(view)
+        } else if (!viewModel.uiState.value.isCheckoutTransitionActive) {
+          stopCheckoutTransitionWatchers()
+        }
       }
 
       override fun onPageCommitVisible(view: WebView, url: String?) {
         super.onPageCommitVisible(view, url)
+        injectCheckoutVerifiedFlagIfNeeded(view, url)
         injectPresentationCustomization(view, url)
-        viewModel.onPageCommitted()
+        viewModel.onPageCommitted(url)
       }
 
       override fun onPageFinished(view: WebView, url: String?) {
@@ -231,6 +254,7 @@ class BepWebViewController(
         viewModel.onPageFinished(url, view.canGoBack())
 
         if (UrlPolicy.isHomePage(url)) {
+          stopRazorpayPolling()
           if (viewModel.consumePendingOpenAccount()) {
             mainHandler.postDelayed({ openAccountOrLoginModal() }, 450L)
             viewModel.markAutoLoginCompleted()
@@ -239,6 +263,10 @@ class BepWebViewController(
           if (viewModel.consumePendingScrollToCourses()) {
             mainHandler.postDelayed({ scrollToCourses() }, 350L)
           }
+        } else if (UrlPolicy.isFirstPartyHttps(url) && !UrlPolicy.isActiveExamPage(url)) {
+          startRazorpayPolling(view)
+        } else {
+          stopRazorpayPolling()
         }
 
         scheduleOncePerLaunchAutoLogin(view, url)
@@ -249,6 +277,7 @@ class BepWebViewController(
         viewModel.onBackAvailabilityChanged(view.canGoBack())
         if (!url.isNullOrBlank()) {
           viewModel.onPageStarted(url)
+          injectCheckoutVerifiedFlagIfNeeded(view, url)
           injectPresentationCustomization(view, url)
         }
       }
@@ -409,6 +438,15 @@ class BepWebViewController(
       }
     }
 
+  private fun injectCheckoutVerifiedFlagIfNeeded(webView: WebView, targetUrl: String?) {
+    val verifiedPath = viewModel.verifiedCheckoutPathFor(targetUrl) ?: return
+    val escapedPath = JSONObject.quote(verifiedPath)
+    webView.evaluateJavascript(
+      "(function(){try{window.__bepVerifiedBepPayPath=$escapedPath;}catch(e){}})();",
+      null,
+    )
+  }
+
   /**
    * Injects strictly scoped, idempotent app-local CSS/DOM presentation polish
    * ONLY on exact first-party HTTPS pages (never on external or checkout pages).
@@ -422,6 +460,7 @@ class BepWebViewController(
       return
     }
 
+    injectCheckoutVerifiedFlagIfNeeded(targetView, targetUrl)
     val script = AppPresentationScript.buildInjectScript(viewModel.uiState.value.blockOptionalTrackers)
     targetView.evaluateJavascript(script) { rawResult ->
       parsePresentationResult(targetView, rawResult)
@@ -463,6 +502,8 @@ class BepWebViewController(
       val authStateRaw = json.optString("authState", session)
       val authJustCompleted = json.optBoolean("authJustCompleted", false)
       val sessionVerified = json.optBoolean("sessionVerified", false)
+      val checkoutTransitionActive = json.optBoolean("checkoutTransitionActive", false)
+      val checkoutTransitionReason = json.optString("checkoutTransitionReason", "none")
 
       // Debug-only non-PII diagnostic counts (no credentials, emails, tokens, or URLs)
       if (BuildConfig.DEBUG) {
@@ -472,7 +513,8 @@ class BepWebViewController(
             "excluded=$excludedSocial authState=$authStateRaw verified=$sessionVerified " +
             "justCompleted=$authJustCompleted session=$session authOpen=$authModalOpen mode=$authMode " +
             "entitlement=$entitlementMode owned=$ownedCount browseAll=$browseAllActive " +
-            "firstTestLocked=$firstTestServerLocked rzp=$razorpayActive",
+            "firstTestLocked=$firstTestServerLocked rzp=$razorpayActive " +
+            "coTrans=$checkoutTransitionActive coReason=$checkoutTransitionReason",
         )
       }
 
@@ -498,6 +540,17 @@ class BepWebViewController(
           authJustCompleted = authJustCompleted,
           currentUrl = webView.url ?: UrlPolicy.HOME_URL,
         )
+      viewModel.onCheckoutTransitionReported(
+        active = checkoutTransitionActive,
+        reason = checkoutTransitionReason,
+        currentUrl = webView.url,
+      )
+      if (checkoutTransitionActive && !razorpayActive && !authModalOpen) {
+        startCheckoutTransitionPolling(webView)
+      } else if (!viewModel.uiState.value.isCheckoutTransitionActive || razorpayActive || authModalOpen) {
+        stopCheckoutTransitionWatchers()
+      }
+
       if (authStateRaw == "signed_in") {
         viewModel.onToggleBrowseOtherCourses(browseAllActive)
         stopAuthStatePolling()
@@ -556,6 +609,74 @@ class BepWebViewController(
     isPollingAuthState = false
     authSyncRunnable?.let { mainHandler.removeCallbacks(it) }
     authSyncRunnable = null
+  }
+
+  private fun startRazorpayPolling(webView: WebView) {
+    if (isPollingRazorpay) return
+    isPollingRazorpay = true
+    val poll =
+      object : Runnable {
+        override fun run() {
+          if (!isPollingRazorpay || activeWebView !== webView) return
+          val url = webView.url
+          if (!UrlPolicy.isFirstPartyHttps(url) || UrlPolicy.isHomePage(url) || UrlPolicy.isActiveExamPage(url)) {
+            stopRazorpayPolling()
+            return
+          }
+          webView.evaluateJavascript(AppPresentationScript.CHECK_RAZORPAY_STATE_JS) { raw ->
+            val active = raw?.trim('"') == "1"
+            viewModel.onRazorpayVisibilityChanged(active)
+          }
+          mainHandler.postDelayed(this, 1000L)
+        }
+      }
+    razorpayPollRunnable = poll
+    mainHandler.postDelayed(poll, 1000L)
+  }
+
+  private fun stopRazorpayPolling() {
+    isPollingRazorpay = false
+    razorpayPollRunnable?.let { mainHandler.removeCallbacks(it) }
+    razorpayPollRunnable = null
+  }
+
+  private fun scheduleCheckoutTransitionTimeout(webView: WebView) {
+    checkoutTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+    val timeout = Runnable {
+      if (activeWebView !== webView) return@Runnable
+      stopCheckoutTransitionWatchers()
+      viewModel.clearCheckoutTransition()
+      webView.evaluateJavascript(AppPresentationScript.CLEAR_CHECKOUT_TRANSITION_JS, null)
+    }
+    checkoutTimeoutRunnable = timeout
+    mainHandler.postDelayed(timeout, 12_000L)
+  }
+
+  private fun startCheckoutTransitionPolling(webView: WebView) {
+    if (isPollingCheckout) return
+    isPollingCheckout = true
+    val poll =
+      object : Runnable {
+        override fun run() {
+          if (!isPollingCheckout || activeWebView !== webView) return
+          if (!viewModel.uiState.value.isCheckoutTransitionActive) {
+            stopCheckoutTransitionWatchers()
+            return
+          }
+          injectPresentationCustomization(webView, webView.url)
+          mainHandler.postDelayed(this, 350L)
+        }
+      }
+    checkoutPollRunnable = poll
+    mainHandler.postDelayed(poll, 350L)
+  }
+
+  private fun stopCheckoutTransitionWatchers() {
+    isPollingCheckout = false
+    checkoutPollRunnable?.let { mainHandler.removeCallbacks(it) }
+    checkoutPollRunnable = null
+    checkoutTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+    checkoutTimeoutRunnable = null
   }
 
   private fun routeTopLevelUrl(rawUrl: String?): Boolean {
@@ -731,6 +852,8 @@ class BepWebViewController(
 
   fun openHomeAndScrollTop() {
     val webView = activeWebView ?: return
+    recentNewsArticleUrl = null
+    viewModel.closeRecentNewsToHome()
     viewModel.onNavigationStartedClearingError()
     viewModel.onTabSelected(BepTab.HOME)
     if (UrlPolicy.isHomePage(webView.url)) {
@@ -740,16 +863,27 @@ class BepWebViewController(
     }
   }
 
-  fun openCoursesSection() {
+  fun openArticleFromRecentNews(url: String) {
     val webView = activeWebView ?: return
-    viewModel.onNavigationStartedClearingError()
-    viewModel.onTabSelected(BepTab.COURSES)
-    if (UrlPolicy.isHomePage(webView.url)) {
-      scrollToCourses()
-    } else {
-      viewModel.setPendingScrollToCourses()
-      webView.loadUrl(UrlPolicy.HOME_URL)
+    if (!UrlPolicy.isFirstPartyHttps(url)) {
+      Toast.makeText(context, R.string.toast_blocked_unsafe_link, Toast.LENGTH_SHORT).show()
+      return
     }
+    recentNewsArticleUrl = url
+    viewModel.onNavigationStartedClearingError()
+    viewModel.onRecentNewsArticleOpened(url)
+    webView.loadUrl(url)
+  }
+
+  fun isOnRecentNewsEntryArticle(): Boolean {
+    val entry = recentNewsArticleUrl ?: return false
+    val current = activeWebView?.url ?: return false
+    return normalizeComparableUrl(current) == normalizeComparableUrl(entry)
+  }
+
+  private fun normalizeComparableUrl(raw: String): String {
+    val withoutFragment = raw.substringBefore('#').trim()
+    return withoutFragment.trimEnd('/').lowercase()
   }
 
   private fun scrollToCourses() {
@@ -760,7 +894,9 @@ class BepWebViewController(
 
   fun openAccountOrLoginModal(selectAccountTab: Boolean = true) {
     val webView = activeWebView ?: return
+    recentNewsArticleUrl = null
     if (selectAccountTab) {
+      viewModel.closeRecentNewsToAccount()
       viewModel.onTabSelected(BepTab.ACCOUNT)
     }
     if (!UrlPolicy.isFirstPartyHttps(webView.url)) {
@@ -837,6 +973,8 @@ class BepWebViewController(
 
   fun loadHome() {
     val webView = activeWebView ?: return
+    recentNewsArticleUrl = null
+    viewModel.closeRecentNewsToHome()
     viewModel.onNavigationStartedClearingError()
     viewModel.onTabSelected(BepTab.HOME)
     webView.loadUrl(UrlPolicy.HOME_URL)
@@ -844,8 +982,18 @@ class BepWebViewController(
 
   fun canGoBack(): Boolean = activeWebView?.canGoBack() == true
 
+  fun cancelCheckoutTransitionAndGoBack() {
+    stopCheckoutTransitionWatchers()
+    viewModel.clearCheckoutTransition()
+    activeWebView?.evaluateJavascript(AppPresentationScript.CLEAR_CHECKOUT_TRANSITION_JS, null)
+    goBack()
+  }
+
   fun goBack() {
     val webView = activeWebView ?: return
+    stopCheckoutTransitionWatchers()
+    viewModel.clearCheckoutTransition()
+    webView.evaluateJavascript(AppPresentationScript.CLEAR_CHECKOUT_TRANSITION_JS, null)
     if (webView.canGoBack()) {
       viewModel.onNavigationStartedClearingError()
       webView.goBack()
@@ -858,10 +1006,17 @@ class BepWebViewController(
   }
 
   fun onResume() {
-    activeWebView?.onResume()
+    activeWebView?.let { wv ->
+      wv.onResume()
+      val url = wv.url
+      if (UrlPolicy.isFirstPartyHttps(url) && !UrlPolicy.isHomePage(url) && !UrlPolicy.isActiveExamPage(url)) {
+        startRazorpayPolling(wv)
+      }
+    }
   }
 
   fun onPause() {
+    stopRazorpayPolling()
     flushCookies()
     activeWebView?.onPause()
   }
@@ -870,6 +1025,8 @@ class BepWebViewController(
     cancelPendingAutoLogin()
     cancelPendingStylePasses()
     stopAuthStatePolling()
+    stopRazorpayPolling()
+    stopCheckoutTransitionWatchers()
     activeWebView?.let { wv ->
       wv.stopLoading()
       (wv.parent as? ViewGroup)?.removeView(wv)
@@ -882,6 +1039,8 @@ class BepWebViewController(
     cancelPendingAutoLogin()
     cancelPendingStylePasses()
     stopAuthStatePolling()
+    stopRazorpayPolling()
+    stopCheckoutTransitionWatchers()
     flushCookies()
     destroyActiveWebViewOnly()
     activeSwipeLayout = null

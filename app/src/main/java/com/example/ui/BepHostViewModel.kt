@@ -1,13 +1,29 @@
 package com.example.ui
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.news.NewsArticle
+import com.example.news.RecentNewsFeed
+import com.example.news.RecentNewsUiState
 import com.example.security.UrlPolicy
+import java.io.IOException
+import java.net.URI
+import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
-class BepHostViewModel : ViewModel() {
+private const val CHECKOUT_TRANSITION_TTL_MS = 12_000L
+
+class BepHostViewModel(
+  private val newsFetcher: suspend () -> Result<List<NewsArticle>> = {
+    RecentNewsFeed.fetchLatestArticles()
+  },
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+) : ViewModel() {
   private val _uiState = MutableStateFlow(BepHostUiState())
   val uiState: StateFlow<BepHostUiState> = _uiState.asStateFlow()
 
@@ -17,6 +33,148 @@ class BepHostViewModel : ViewModel() {
   private var pendingOpenAccount = false
   private var handledHomeRedirectForCurrentSession = false
   private var lastKnownAuthState = AuthState.LOADING
+  private var newsFetchJob: Job? = null
+  private var verifiedCheckoutOrigin: String = ""
+  private var verifiedCheckoutCoursePath: String = ""
+  private var verifiedCheckoutTestPath: String = ""
+  private var verifiedCheckoutExpiresAtMs: Long = 0L
+
+  private fun normalizePathForCheckout(rawPath: String?): String {
+    val trimmed = rawPath.orEmpty().trim().lowercase(Locale.ROOT)
+    if (trimmed.isEmpty() || trimmed == "/") return "/"
+    return trimmed.trimEnd('/')
+  }
+
+  private fun parseFirstPartyOriginAndPath(rawUrl: String?): Triple<String, String, String>? {
+    if (!UrlPolicy.isFirstPartyHttps(rawUrl)) return null
+    val uri =
+      try {
+        URI(rawUrl!!.trim())
+      } catch (_: Exception) {
+        return null
+      }
+    val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return null
+    val origin = "https://$host"
+    val path = normalizePathForCheckout(uri.rawPath)
+    val fragment = uri.rawFragment.orEmpty().lowercase(Locale.ROOT)
+    return Triple(origin, path, fragment)
+  }
+
+  /**
+   * Arms the one-shot checkout transition ONLY when navigating from a trusted first-party
+   * course-series page (/p/...) to a DIFFERENT first-party test page (/p/...) carrying #bep-pay.
+   * Direct links (no course source page or no #bep-pay hash) never arm this state.
+   */
+  fun onPotentialBepPayNavigation(targetUrl: String?, sourceUrl: String?): Boolean {
+    val target = parseFirstPartyOriginAndPath(targetUrl) ?: return false
+    val (targetOrigin, targetPath, targetFragment) = target
+    if (targetFragment != "bep-pay" || !targetPath.startsWith("/p/")) {
+      return false
+    }
+    val source = parseFirstPartyOriginAndPath(sourceUrl)
+    if (source == null || source.first != targetOrigin) {
+      clearCheckoutTransition()
+      return false
+    }
+    val sourcePath = source.second
+    if (!sourcePath.startsWith("/p/") || sourcePath == targetPath) {
+      clearCheckoutTransition()
+      return false
+    }
+    val expiresAt = clockMs() + CHECKOUT_TRANSITION_TTL_MS
+    verifiedCheckoutOrigin = targetOrigin
+    verifiedCheckoutCoursePath = sourcePath
+    verifiedCheckoutTestPath = targetPath
+    verifiedCheckoutExpiresAtMs = expiresAt
+    _uiState.update {
+      it.copy(
+        isCheckoutTransitionActive = true,
+        checkoutTransitionTestPath = targetPath,
+        checkoutTransitionCoursePath = sourcePath,
+        checkoutTransitionExpiresAtMs = expiresAt,
+      )
+    }
+    return true
+  }
+
+  /**
+   * Returns the verified test pathname only while the one-shot handoff is unexpired and matches
+   * the exact trusted origin + test pathname.
+   */
+  fun verifiedCheckoutPathFor(url: String?): String? {
+    if (verifiedCheckoutTestPath.isEmpty()) return null
+    if (clockMs() >= verifiedCheckoutExpiresAtMs) {
+      clearCheckoutTransition()
+      return null
+    }
+    val parsed = parseFirstPartyOriginAndPath(url) ?: return null
+    return if (parsed.first == verifiedCheckoutOrigin && parsed.second == verifiedCheckoutTestPath) {
+      verifiedCheckoutTestPath
+    } else {
+      null
+    }
+  }
+
+  fun onCheckoutTransitionReported(
+    active: Boolean,
+    reason: String,
+    currentUrl: String?,
+  ) {
+    if (!active) {
+      // Only keep native overlay armed before the page DOM has committed/decided;
+      // once JS reports a definitive non-active reason, clear immediately.
+      if (
+        reason == "razorpay_opened" ||
+          reason == "auth_required" ||
+          reason == "already_entitled" ||
+          reason == "error_restored" ||
+          reason == "expired" ||
+          reason == "direct_link" ||
+          reason == "mismatch" ||
+          reason == "none"
+      ) {
+        clearCheckoutTransition()
+      }
+      return
+    }
+    val verifiedPath = verifiedCheckoutPathFor(currentUrl)
+    if (verifiedPath == null) {
+      clearCheckoutTransition()
+      return
+    }
+    _uiState.update {
+      it.copy(
+        isCheckoutTransitionActive = true,
+        checkoutTransitionTestPath = verifiedPath,
+        checkoutTransitionCoursePath = verifiedCheckoutCoursePath,
+        checkoutTransitionExpiresAtMs = verifiedCheckoutExpiresAtMs,
+      )
+    }
+  }
+
+  fun clearCheckoutTransition() {
+    verifiedCheckoutOrigin = ""
+    verifiedCheckoutCoursePath = ""
+    verifiedCheckoutTestPath = ""
+    verifiedCheckoutExpiresAtMs = 0L
+    _uiState.update { state ->
+      if (
+        !state.isCheckoutTransitionActive &&
+          state.checkoutTransitionTestPath.isEmpty() &&
+          state.checkoutTransitionCoursePath.isEmpty() &&
+          state.checkoutTransitionExpiresAtMs == 0L
+      ) {
+        state
+      } else {
+        state.copy(
+          isCheckoutTransitionActive = false,
+          checkoutTransitionTestPath = "",
+          checkoutTransitionCoursePath = "",
+          checkoutTransitionExpiresAtMs = 0L,
+        )
+      }
+    }
+  }
 
   fun setInitialTrackerBlockingPreference(enabled: Boolean) {
     _uiState.update { it.copy(blockOptionalTrackers = enabled) }
@@ -35,7 +193,118 @@ class BepHostViewModel : ViewModel() {
   }
 
   fun onTabSelected(tab: BepTab) {
-    _uiState.update { it.copy(activeTab = tab) }
+    _uiState.update { state ->
+      when (tab) {
+        BepTab.RECENT_NEWS -> state.copy(activeTab = BepTab.RECENT_NEWS)
+        BepTab.HOME ->
+          state.copy(
+            activeTab = BepTab.HOME,
+            isRecentNewsOpen = false,
+            openedFromRecentNews = false,
+          )
+        BepTab.ACCOUNT ->
+          state.copy(
+            activeTab = BepTab.ACCOUNT,
+            isRecentNewsOpen = false,
+            openedFromRecentNews = false,
+          )
+      }
+    }
+  }
+
+  fun openRecentNews() {
+    _uiState.update {
+      it.copy(
+        activeTab = BepTab.RECENT_NEWS,
+        isRecentNewsOpen = true,
+        openedFromRecentNews = false,
+      )
+    }
+    refreshRecentNews()
+  }
+
+  fun refreshRecentNews() {
+    newsFetchJob?.cancel()
+    _uiState.update { state ->
+      val current = state.recentNewsState
+      val next =
+        if (current is RecentNewsUiState.Success) {
+          current.copy(isRefreshing = true)
+        } else {
+          RecentNewsUiState.Loading
+        }
+      state.copy(recentNewsState = next)
+    }
+    newsFetchJob =
+      viewModelScope.launch {
+        val result = newsFetcher()
+        _uiState.update { state ->
+          val next =
+            result.fold(
+              onSuccess = { articles ->
+                if (articles.isEmpty()) RecentNewsUiState.Empty
+                else RecentNewsUiState.Success(articles = articles, isRefreshing = false)
+              },
+              onFailure = { error ->
+                val isOffline = error is IOException
+                RecentNewsUiState.Error(isOffline = isOffline)
+              },
+            )
+          state.copy(recentNewsState = next)
+        }
+      }
+  }
+
+  fun onRecentNewsArticleOpened(articleUrl: String? = null) {
+    _uiState.update { state ->
+      val nextUrl = articleUrl?.takeIf { it.isNotBlank() } ?: state.currentUrl
+      val isHome = if (articleUrl != null) UrlPolicy.isHomePage(nextUrl) else state.isHomePage
+      val isExamOrCheckout =
+        if (articleUrl != null) UrlPolicy.isActiveExamPage(nextUrl) else state.isExamOrCheckoutPage
+      state.copy(
+        activeTab = BepTab.RECENT_NEWS,
+        isRecentNewsOpen = false,
+        openedFromRecentNews = true,
+        currentUrl = nextUrl,
+        isHomePage = isHome,
+        isExamOrCheckoutPage = isExamOrCheckout,
+        pullToRefreshEnabled =
+          if (articleUrl != null) UrlPolicy.isPullToRefreshAllowed(nextUrl)
+          else state.pullToRefreshEnabled,
+        errorState = null,
+      )
+    }
+  }
+
+  fun returnFromArticleToRecentNews() {
+    _uiState.update {
+      it.copy(
+        activeTab = BepTab.RECENT_NEWS,
+        isRecentNewsOpen = true,
+        openedFromRecentNews = false,
+        errorState = null,
+      )
+    }
+  }
+
+  fun closeRecentNewsToHome() {
+    _uiState.update {
+      it.copy(
+        activeTab = BepTab.HOME,
+        isRecentNewsOpen = false,
+        openedFromRecentNews = false,
+      )
+    }
+  }
+
+  fun closeRecentNewsToAccount() {
+    _uiState.update {
+      it.copy(
+        activeTab = BepTab.ACCOUNT,
+        isRecentNewsOpen = false,
+        openedFromRecentNews = false,
+      )
+    }
   }
 
   fun setPendingScrollToCourses() {
@@ -151,11 +420,34 @@ class BepHostViewModel : ViewModel() {
           justLoggedOut -> BepTab.HOME
           else -> state.activeTab
         }
+      if (effectiveFullscreenAuth || razorpayActive || justLoggedOut) {
+        verifiedCheckoutOrigin = ""
+        verifiedCheckoutCoursePath = ""
+        verifiedCheckoutTestPath = ""
+        verifiedCheckoutExpiresAtMs = 0L
+      }
+      val keepCheckoutTransition =
+        !effectiveFullscreenAuth &&
+          !razorpayActive &&
+          !justLoggedOut &&
+          state.isCheckoutTransitionActive &&
+          clockMs() < state.checkoutTransitionExpiresAtMs
       state.copy(
         authState = incomingAuthState,
         isSignedIn = signedInNow,
         activeTab = resolvedTab,
         isFullscreenAuthActive = effectiveFullscreenAuth,
+        isRazorpayActive = razorpayActive,
+        isCheckoutTransitionActive = keepCheckoutTransition,
+        checkoutTransitionTestPath = if (keepCheckoutTransition) state.checkoutTransitionTestPath else "",
+        checkoutTransitionCoursePath = if (keepCheckoutTransition) state.checkoutTransitionCoursePath else "",
+        checkoutTransitionExpiresAtMs = if (keepCheckoutTransition) state.checkoutTransitionExpiresAtMs else 0L,
+        isRecentNewsOpen =
+          if (effectiveFullscreenAuth || razorpayActive || justSignedIn || justLoggedOut) false
+          else state.isRecentNewsOpen,
+        openedFromRecentNews =
+          if (effectiveFullscreenAuth || razorpayActive || justSignedIn || justLoggedOut) false
+          else state.openedFromRecentNews,
         authMode = if (effectiveFullscreenAuth) authMode else "none",
         entitlementMode = if (signedInNow) parsedEntitlementMode else EntitlementDisplayMode.ALL_COURSES,
         ownedCourseCount = if (signedInNow) ownedCount.coerceAtLeast(0) else 0,
@@ -222,30 +514,82 @@ class BepHostViewModel : ViewModel() {
     _uiState.update { it.copy(progress = clamped) }
   }
 
+  fun onRazorpayVisibilityChanged(active: Boolean) {
+    if (active) {
+      verifiedCheckoutOrigin = ""
+      verifiedCheckoutCoursePath = ""
+      verifiedCheckoutTestPath = ""
+      verifiedCheckoutExpiresAtMs = 0L
+    }
+    _uiState.update { state ->
+      if (
+        state.isRazorpayActive == active &&
+          (!active || (!state.isRecentNewsOpen && !state.isCheckoutTransitionActive))
+      ) {
+        state
+      } else {
+        state.copy(
+          isRazorpayActive = active,
+          isCheckoutTransitionActive = if (active) false else state.isCheckoutTransitionActive,
+          checkoutTransitionTestPath = if (active) "" else state.checkoutTransitionTestPath,
+          checkoutTransitionCoursePath = if (active) "" else state.checkoutTransitionCoursePath,
+          checkoutTransitionExpiresAtMs = if (active) 0L else state.checkoutTransitionExpiresAtMs,
+          isRecentNewsOpen = if (active) false else state.isRecentNewsOpen,
+          openedFromRecentNews = if (active) false else state.openedFromRecentNews,
+        )
+      }
+    }
+  }
+
   fun onPageStarted(url: String?) {
-    val safeUrl = url ?: _uiState.value.currentUrl
+    val previousUrl = _uiState.value.currentUrl
+    val safeUrl = url?.takeIf { it.isNotBlank() } ?: previousUrl
     val isHome = UrlPolicy.isHomePage(safeUrl)
     val isExamOrCheckout = UrlPolicy.isActiveExamPage(safeUrl)
+    if (!onPotentialBepPayNavigation(safeUrl, previousUrl)) {
+      if (verifiedCheckoutPathFor(safeUrl) == null) {
+        clearCheckoutTransition()
+      }
+    }
     _uiState.update {
       it.copy(
         currentUrl = safeUrl,
         isHomePage = isHome,
         isExamOrCheckoutPage = isExamOrCheckout,
+        isRazorpayActive = if (isHome) false else it.isRazorpayActive,
         pullToRefreshEnabled = UrlPolicy.isPullToRefreshAllowed(safeUrl),
       )
     }
   }
 
-  fun onPageCommitted() {
-    // On non-home pages dismiss splash immediately; on home wait briefly for session/auth detection
-    // so signed-out users enter full-screen branded login without flashing the homepage first.
-    if (!_uiState.value.isHomePage) {
-      _uiState.update { it.copy(isInitialLoadComplete = true) }
+  fun onPageCommitted(url: String? = null) {
+    val targetUrl = url?.takeIf { it.isNotBlank() }
+    val resolvedUrlForCheck = targetUrl ?: _uiState.value.currentUrl
+    if (verifiedCheckoutPathFor(resolvedUrlForCheck) == null) {
+      clearCheckoutTransition()
+    }
+    _uiState.update { state ->
+      val resolvedUrl = targetUrl ?: state.currentUrl
+      val isHome = UrlPolicy.isHomePage(resolvedUrl)
+      val isExamOrCheckout = UrlPolicy.isActiveExamPage(resolvedUrl)
+      state.copy(
+        currentUrl = resolvedUrl,
+        isHomePage = isHome,
+        isExamOrCheckoutPage = isExamOrCheckout,
+        isRazorpayActive = if (isHome) false else state.isRazorpayActive,
+        pullToRefreshEnabled = UrlPolicy.isPullToRefreshAllowed(resolvedUrl),
+        // On non-home pages dismiss splash immediately; on home wait briefly for session/auth detection
+        // so signed-out users enter full-screen branded login without flashing the homepage first.
+        isInitialLoadComplete = if (isHome) state.isInitialLoadComplete else true,
+      )
     }
   }
 
   fun onPageFinished(url: String?, canGoBack: Boolean) {
-    val safeUrl = url ?: _uiState.value.currentUrl
+    val safeUrl = url?.takeIf { it.isNotBlank() } ?: _uiState.value.currentUrl
+    if (verifiedCheckoutPathFor(safeUrl) == null) {
+      clearCheckoutTransition()
+    }
     val isHome = UrlPolicy.isHomePage(safeUrl)
     val isExamOrCheckout = UrlPolicy.isActiveExamPage(safeUrl)
     _uiState.update { state ->
@@ -256,6 +600,7 @@ class BepHostViewModel : ViewModel() {
         currentUrl = safeUrl,
         isHomePage = isHome,
         isExamOrCheckoutPage = isExamOrCheckout,
+        isRazorpayActive = if (isHome) false else state.isRazorpayActive,
         isFullscreenAuthActive = if (isExamOrCheckout) false else state.isFullscreenAuthActive,
         canGoBack = canGoBack,
         pullToRefreshEnabled = UrlPolicy.isPullToRefreshAllowed(safeUrl),
@@ -272,6 +617,7 @@ class BepHostViewModel : ViewModel() {
   }
 
   fun onRefreshRequested() {
+    clearCheckoutTransition()
     _uiState.update {
       it.copy(
         isRefreshing = true,
@@ -290,6 +636,7 @@ class BepHostViewModel : ViewModel() {
   }
 
   fun onMainFrameError(failingUrl: String, isOffline: Boolean) {
+    clearCheckoutTransition()
     val checkoutRelated = UrlPolicy.isPaymentRelatedUrl(failingUrl)
     val error =
       if (isOffline) {
@@ -308,6 +655,7 @@ class BepHostViewModel : ViewModel() {
   }
 
   fun onSslError(failingUrl: String) {
+    clearCheckoutTransition()
     _uiState.update {
       it.copy(
         isInitialLoadComplete = true,

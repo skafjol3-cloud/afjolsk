@@ -108,24 +108,66 @@ class FakeElement {
   setAttribute(k, v) { this.attributes.set(k.toLowerCase(), String(v)); }
   removeAttribute(k) { this.attributes.delete(k.toLowerCase()); }
   hasAttribute(k) { return this.attributes.has(k.toLowerCase()); }
-  addEventListener(type, fn) {
+  addEventListener(type, fn, useCapture = false) {
     if (!this._listeners.has(type)) this._listeners.set(type, []);
-    this._listeners.get(type).push(fn);
+    this._listeners.get(type).push({ fn, useCapture: !!useCapture });
   }
   dispatchEvent(ev) {
     ev.defaultPrevented = false;
+    ev._stopped = false;
+    if (!ev.target) ev.target = this;
     ev.preventDefault = () => { ev.defaultPrevented = true; };
     ev.stopPropagation = () => { ev._stopped = true; };
+    ev.stopImmediatePropagation = () => { ev._stopped = true; ev._immStopped = true; };
+    const chain = [];
     let cur = this;
-    while (cur) {
-      const fns = cur._listeners.get(ev.type) || [];
-      for (const fn of fns) fn.call(cur, ev);
-      if (ev._stopped) break;
-      cur = cur.parentElement;
+    while (cur) { chain.push(cur); cur = cur.parentElement; }
+    // Capture phase from ownerDocument -> target
+    const docListeners = this._ownerDoc && this._ownerDoc._listeners ? (this._ownerDoc._listeners.get(ev.type) || []) : [];
+    for (const entry of docListeners) {
+      if (entry.useCapture) {
+        entry.fn.call(this._ownerDoc, ev);
+        if (ev._immStopped) return;
+      }
+    }
+    if (!ev._stopped) {
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const node = chain[i];
+        const fns = node._listeners.get(ev.type) || [];
+        for (const entry of fns) {
+          if (entry.useCapture) {
+            entry.fn.call(node, ev);
+            if (ev._immStopped) return;
+          }
+        }
+        if (ev._stopped) break;
+      }
+    }
+    // Bubble phase target -> ownerDocument
+    if (!ev._stopped) {
+      for (let i = 0; i < chain.length; i++) {
+        const node = chain[i];
+        const fns = node._listeners.get(ev.type) || [];
+        for (const entry of fns) {
+          if (!entry.useCapture) {
+            entry.fn.call(node, ev);
+            if (ev._immStopped) return;
+          }
+        }
+        if (ev._stopped) break;
+      }
+    }
+    if (!ev._stopped) {
+      for (const entry of docListeners) {
+        if (!entry.useCapture) {
+          entry.fn.call(this._ownerDoc, ev);
+          if (ev._immStopped) return;
+        }
+      }
     }
   }
   click() {
-    this.dispatchEvent({ type: 'click' });
+    this.dispatchEvent({ type: 'click', target: this });
   }
   get open() { return this.hasAttribute('open'); }
   close() {
@@ -293,9 +335,11 @@ function makeFakeJwt(payloadObj) {
 
 function createDocumentEnvironment({
   url = 'https://www.banglaexampreparation.in/',
+  referrer = '',
   setup,
   windowExtras = {},
   fetchImpl = undefined,
+  sharedSessionStorage = undefined,
 }) {
   const html = new FakeElement('html');
   const head = new FakeElement('head');
@@ -303,14 +347,29 @@ function createDocumentEnvironment({
   html.appendChild(head);
   html.appendChild(body);
 
+  const docListeners = new Map();
   const document = {
     documentElement: html,
     head,
     body,
-    createElement: (tag) => new FakeElement(tag),
+    referrer,
+    _listeners: docListeners,
+    addEventListener: (type, fn, useCapture = false) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push({ fn, useCapture: !!useCapture });
+    },
+    createElement: (tag) => {
+      const el = new FakeElement(tag);
+      el._ownerDoc = document;
+      return el;
+    },
     getElementById: (id) => html.querySelectorAll('*').find(e => e.id === id) || null,
     querySelector: (sel) => html.querySelector(sel),
     querySelectorAll: (sel) => html.querySelectorAll(sel),
+  };
+  const tagDoc = (node) => {
+    node._ownerDoc = document;
+    for (const ch of node.children) tagDoc(ch);
   };
 
   class FakeMutationObserver {
@@ -320,10 +379,15 @@ function createDocumentEnvironment({
   }
 
   setup({ document, html, head, body });
+  tagDoc(html);
 
+  const parsedUrl = new URL(url);
   const locationObj = {
-    hostname: new URL(url).hostname,
-    pathname: new URL(url).pathname,
+    origin: parsedUrl.origin,
+    hostname: parsedUrl.hostname,
+    pathname: parsedUrl.pathname,
+    search: parsedUrl.search,
+    hash: parsedUrl.hash,
     href: url,
   };
 
@@ -333,6 +397,25 @@ function createDocumentEnvironment({
     setItem: (k, v) => { storageMap.set(String(k), String(v)); },
     removeItem: (k) => { storageMap.delete(String(k)); },
     clear: () => { storageMap.clear(); },
+  };
+  const sessionMap = sharedSessionStorage || new Map();
+  const sessionStorageMock = {
+    getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+    setItem: (k, v) => { sessionMap.set(String(k), String(v)); },
+    removeItem: (k) => { sessionMap.delete(String(k)); },
+    clear: () => { sessionMap.clear(); },
+  };
+  const winListeners = new Map();
+  const timers = [];
+  let nextTimerId = 1;
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    const t = timers.find(item => item.id === id);
+    if (t) t.cleared = true;
   };
   const consoleLogs = [];
   const fakeConsole = {
@@ -348,10 +431,20 @@ function createDocumentEnvironment({
       getComputedStyle: (el) => el.style,
       MutationObserver: FakeMutationObserver,
       localStorage: localStorageMock,
+      sessionStorage: sessionStorageMock,
       scrollTo: () => {},
+      addEventListener: (type, fn) => {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      dispatchEvent: (ev) => {
+        const fns = winListeners.get(ev.type) || [];
+        for (const fn of fns) fn(ev);
+      },
       ...windowExtras,
     },
     localStorage: localStorageMock,
+    sessionStorage: sessionStorageMock,
     console: fakeConsole,
     URL,
     JSON,
@@ -366,19 +459,29 @@ function createDocumentEnvironment({
     encodeURIComponent,
     atob: (s) => Buffer.from(s, 'base64').toString('utf8'),
     fetch: fetchImpl,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
   };
   sandbox.window.document = document;
+  sandbox.window.setTimeout = fakeSetTimeout;
+  sandbox.window.clearTimeout = fakeClearTimeout;
   const ctx = vm.createContext(sandbox);
   return {
     document,
     window: sandbox.window,
     location: locationObj,
     localStorage: localStorageMock,
+    sessionStorage: sessionStorageMock,
+    sessionMap,
+    timers,
+    flushTimers: () => {
+      const pending = timers.filter(t => !t.cleared);
+      pending.forEach(t => { t.cleared = true; t.fn(); });
+    },
     consoleLogs,
     run: () => JSON.parse(vm.runInContext(PRODUCTION_JS, ctx)),
     runAutoLogin: () => vm.runInContext(AUTO_LOGIN_JS, ctx),
+    runJs: (src) => vm.runInContext(src, ctx),
     seedSession: (opts = {}) => {
       const expiresAt = opts.expiresAt ?? Math.floor(Date.now() / 1000) + 3600;
       localStorageMock.setItem(
@@ -410,15 +513,15 @@ function buildLiveHomeFixture({ document, body }, { ownedIndices = [], allPass =
 
   const liveCourses = [
     ['https://www.banglaexampreparation.in/p/jenpas-ug-2026.html', 'JENPAS-UG 2026', false],
-    ['https://www.banglaexampreparation.in/p/anm-gnm-2026.html', 'ANM GNM\n  2026', false],
-    ['https://www.banglaexampreparation.in/p/culet-2026.html', 'CULET 2026', true],
-    ['https://www.banglaexampreparation.in/p/jeca-2026.html', 'JECA 2026', false],
+    ['https://www.banglaexampreparation.in/p/anm-gnm-2026.html', 'ANM GNM\n  2026', true],
+    ['https://www.banglaexampreparation.in/p/culet-2026.html', 'CULET 2026', false],
+    ['https://www.banglaexampreparation.in/p/jeca-2026.html', 'JECA 2026', true],
     ['https://www.banglaexampreparation.in/p/jelet-2026.html', 'JELET 2026', false],
     ['https://www.banglaexampreparation.in/p/jemscn-2026.html', 'JEMScN 2026', false],
     ['https://www.banglaexampreparation.in/p/jepbn-2026.html', 'JEPBN 2026', false],
     ['https://www.banglaexampreparation.in/p/aibe-21-2026.html', 'AIBE (21) 2026', false],
     ['https://www.banglaexampreparation.in/p/pharmacist.html', 'Pharmacist Grade-III\nMockTest', false],
-    ['https://www.banglaexampreparation.in/p/wb-cho.html', 'WB CHO MockTest', true],
+    ['https://www.banglaexampreparation.in/p/wb-cho.html', 'WB CHO MockTest', false],
     ['https://www.banglaexampreparation.in/p/norcet-12.html', 'NORCET 12 MockTest', false],
   ];
 
@@ -452,7 +555,7 @@ function buildLiveHomeFixture({ document, body }, { ownedIndices = [], allPass =
 
 const flushAsync = () => new Promise(resolve => setImmediate(resolve));
 
-test('styles ALL 11 direct #HTML2 .grid > a course cards uniformly and excludes social/hidden', () => {
+test('styles ALL 11 direct #HTML2 .grid > a course cards with exact Modern pastel identity colors and excludes social/hidden', () => {
   let fixture;
   const env = createDocumentEnvironment({
     setup: (ctx) => { fixture = buildLiveHomeFixture(ctx); },
@@ -479,27 +582,52 @@ test('styles ALL 11 direct #HTML2 .grid > a course cards uniformly and excludes 
   assert.equal(fixture.grid.parentElement.getAttribute('data-bep-fullwidth'), '1', 'parent #HTML2 must be flattened full-width');
   assert.equal(fixture.grid.parentElement.style.getPropertyValue('padding-left'), '0');
   assert.equal(fixture.grid.parentElement.style.getPropertyValue('padding-right'), '0');
-  assert.equal(fixture.grid.style.getPropertyValue('padding'), '2px 12px 18px 12px');
+  assert.equal(fixture.grid.style.getPropertyValue('padding'), '0 12px 18px 12px');
+
+  const expectedByIndex = [
+    ['jenpas_ug',  '#087d79', '#e7f8f5'],
+    ['anm_gnm',    '#d34b78', '#fff0f5'],
+    ['culet',      '#7755c8', '#f2edff'],
+    ['jeca',       '#3168d0', '#edf3ff'],
+    ['jelet',      '#c77d19', '#fff6e4'],
+    ['jemscn',     '#147f9c', '#eaf8fe'],
+    ['jepbn',      '#228a5a', '#eaf8f0'],
+    ['aibe',       '#7852d0', '#f3edff'],
+    ['pharmacist', '#c17b19', '#fff7e5'],
+    ['wb_cho',     '#cf4e54', '#fff0ef'],
+    ['norcet',     '#087d79', '#e7f8f5'],
+  ];
 
   anchors.forEach((a, idx) => {
     const [expectedHref, , hasNew] = fixture.liveCourses[idx];
+    const [expectedId, expectedAccent, expectedBg] = expectedByIndex[idx];
     assert.equal(a.getAttribute('href'), expectedHref, `href changed on card #${idx}`);
     assert.ok(a.classList.contains('bep-course-card'), `missing card class on card #${idx}`);
-    assert.equal(a.querySelector('.bep-card-icon-badge'), null, `should not inject icon badge on card #${idx}`);
-    assert.equal(a.querySelector('.bep-card-chevron'), null, `should not inject chevron on card #${idx}`);
-    assert.equal(a.style.getPropertyValue('min-height'), '88px', `wrong min-height on card #${idx}`);
-    assert.equal(a.style.getPropertyValue('text-align'), 'center', `must center title on card #${idx}`);
-    assert.ok(a.style.isImportant('background'), `background must be !important on card #${idx}`);
-    assert.equal(a.style.getPropertyValue('background'), '#FFFFFF', `must be clean white card #${idx}`);
+    assert.equal(a.getAttribute('data-bep-card-id'), expectedId, `wrong id on card #${idx}`);
+    assert.equal(a.getAttribute('data-bep-accent'), expectedAccent, `wrong accent on ${expectedId}`);
+    assert.equal(a.style.getPropertyValue('background'), expectedBg, `wrong pastel bg on ${expectedId}`);
+    assert.equal(a.style.getPropertyValue('border-radius'), '15px', `wrong radius on ${expectedId}`);
+    assert.equal(a.style.getPropertyValue('padding'), '12px', `wrong padding on ${expectedId}`);
+    assert.equal(a.style.getPropertyValue('min-height'), '106px', `wrong min-height on ${expectedId}`);
+    assert.equal(a.style.getPropertyValue('text-align'), 'left', `must left-align title on ${expectedId}`);
+    assert.equal(a.style.getPropertyValue('color'), '#102a3a', `wrong navy title color on ${expectedId}`);
+    assert.ok(a.style.isImportant('background'), `background must be !important on ${expectedId}`);
+
+    const icon = a.querySelector('.bep-card-icon-badge');
+    const chev = a.querySelector('.bep-card-chevron');
+    assert.ok(icon, `missing icon badge on ${expectedId}`);
+    assert.equal(icon.style.getPropertyValue('background'), expectedAccent, `wrong icon square color on ${expectedId}`);
+    assert.equal(icon.style.getPropertyValue('width'), '33px', `wrong icon size on ${expectedId}`);
+    assert.ok(chev, `missing chevron on ${expectedId}`);
+    assert.ok(chev.innerHTML.includes(expectedAccent), `chevron stroke must match accent on ${expectedId}`);
+
+    const topRow = a.querySelector('.bep-card-top');
     if (hasNew) {
-      const badge = a.querySelector('.bep-new-badge');
-      assert.ok(badge, `missing New badge on card #${idx}`);
+      const badge = topRow.querySelector('.bep-new-badge');
+      assert.ok(badge, `missing top-right New badge inside .bep-card-top on ${expectedId}`);
       assert.equal(badge.textContent, 'New');
-      assert.ok(a.classList.contains('bep-course-card-new'), `missing extra top padding class on New card #${idx}`);
-      assert.equal(a.style.getPropertyValue('padding'), '30px 14px 16px 14px', `New badge needs non-overlapping top padding on card #${idx}`);
     } else {
-      assert.equal(a.querySelector('.bep-new-badge'), null, `unexpected New badge on card #${idx}`);
-      assert.equal(a.style.getPropertyValue('padding'), '18px 14px', `wrong padding on card #${idx}`);
+      assert.equal(a.querySelector('.bep-new-badge'), null, `unexpected New badge on ${expectedId}`);
     }
   });
 
@@ -507,18 +635,22 @@ test('styles ALL 11 direct #HTML2 .grid > a course cards uniformly and excludes 
   assert.ok(!fixture.hiddenTile.classList.contains('bep-course-card'));
   assert.ok(!fixture.tgTile.classList.contains('bep-course-card'));
 
+  // Idempotence across repeated observer passes
   env.run();
   env.run();
   anchors.forEach((a, idx) => {
     const [, , hasNew] = fixture.liveCourses[idx];
+    assert.equal(a.querySelectorAll('.bep-card-icon-badge').length, 1, `duplicate icon on card #${idx}`);
+    assert.equal(a.querySelectorAll('.bep-card-chevron').length, 1, `duplicate chevron on card #${idx}`);
     assert.equal(a.querySelectorAll('.bep-new-badge').length, hasNew ? 1 : 0, `duplicate New badge on card #${idx}`);
   });
   assert.equal(env.document.querySelectorAll('#bep-mock-test-heading').length, 1);
 });
 
-test('styles unclassified future course inside #HTML2 .grid as clean white card and BREAKING news card', () => {
+test('styles unclassified future course inside #HTML2 .grid with default teal fallback and hides Breaking News completely on Home', () => {
   let card;
   let breaking;
+  let hiddenClassCard;
   const env = createDocumentEnvironment({
     setup: ({ body }) => {
       breaking = new FakeElement('div', { class: 'breaking-news-box' }, 'Breaking News: Exam schedule published today');
@@ -526,7 +658,9 @@ test('styles unclassified future course inside #HTML2 .grid as clean white card 
       const html2 = new FakeElement('div', { id: 'HTML2' });
       const grid = new FakeElement('div', { class: 'grid grid-cols-2' });
       card = new FakeElement('a', { href: 'https://www.banglaexampreparation.in/p/future-exam.html' }, 'WBCS 2027 Prelims');
+      hiddenClassCard = new FakeElement('a', { href: 'https://www.banglaexampreparation.in/p/hidden.html', class: 'hidden' }, 'Hidden By Class');
       grid.appendChild(card);
+      grid.appendChild(hiddenClassCard);
       html2.appendChild(grid);
       body.appendChild(html2);
     },
@@ -536,15 +670,19 @@ test('styles unclassified future course inside #HTML2 .grid as clean white card 
   assert.equal(res.gridFound, true);
   assert.equal(res.eligibleCourses, 1);
   assert.equal(res.styledCourses, 1);
-  assert.equal(res.breakingStyled, true);
+  assert.equal(res.skippedHidden, 1);
+  assert.equal(res.breakingHidden, true);
+  assert.equal(res.breakingStyled, false);
   assert.ok(card.classList.contains('bep-course-card'));
-  assert.equal(card.style.getPropertyValue('background'), '#FFFFFF');
-  assert.equal(card.style.getPropertyValue('text-align'), 'center');
-  assert.ok(breaking.classList.contains('bep-breaking-strip'));
-  assert.equal(breaking.style.getPropertyValue('background'), '#FFFFFF');
-  const pill = breaking.querySelector('.bep-breaking-badge');
-  assert.ok(pill, 'missing BREAKING pill');
-  assert.ok(pill.innerHTML.includes('BREAKING'));
+  assert.equal(card.style.getPropertyValue('background'), '#e7f8f5');
+  assert.ok(card.querySelector('.bep-card-icon-badge').innerHTML.includes('M4 19.5'));
+  assert.ok(!hiddenClassCard.classList.contains('bep-course-card'), 'Tailwind .hidden card must stay untouched');
+  assert.equal(breaking.getAttribute('data-bep-hide'), 'breaking');
+  assert.equal(breaking.style.getPropertyValue('display'), 'none');
+  assert.equal(breaking.style.getPropertyValue('height'), '0');
+  assert.equal(breaking.style.getPropertyValue('margin'), '0');
+  assert.equal(breaking.style.getPropertyValue('padding'), '0');
+  assert.equal(env.document.querySelector('.bep-breaking-badge'), null);
 });
 
 function buildLiveDialogFixture({ body }, { startInSignup = false, startInReset = false } = {}) {
@@ -1197,3 +1335,570 @@ test('course list page labels authoritative Mock Test 1 Free, keeps Test 2+ lock
   assert.equal(t1.querySelector('.bep-test-free-badge'), null);
   assert.equal(t1.querySelector('.bep-test-locked-badge').textContent, 'Locked • ₹199');
 });
+
+test('paywall modals and Razorpay checkout overlay stay untouched with body overflow preserved', () => {
+  let paywallModal;
+  let paywallTextBtn;
+  let rzpContainer;
+  const env = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-2026.html',
+    setup: ({ body }) => {
+      paywallModal = new FakeElement('div', { class: 'modal-overlay', role: 'dialog', 'aria-modal': 'true' });
+      paywallTextBtn = new FakeElement(
+        'div',
+        { class: 'mock-test-paywall' },
+        'Unlock All Mock Tests Only Mock Test 1 is free. Pay ₹199 once to unlock all mock tests.'
+      );
+      paywallModal.appendChild(paywallTextBtn);
+      body.appendChild(paywallModal);
+    },
+  });
+
+  // 1) Paywall modal mentioning "Mock Test 1" & "₹199" MUST NOT get test-card badges or firstTestServerLocked
+  let res = env.run();
+  assert.equal(res.firstTestServerLocked, false);
+  assert.equal(paywallTextBtn.classList.contains('bep-test-card'), false);
+  assert.equal(paywallTextBtn.querySelector('.bep-test-locked-badge'), null);
+  assert.equal(paywallModal.getAttribute('data-bep-fullwidth'), null);
+
+  // Verify inner CSS rules back off when data-bep-razorpay-active="1"
+  const styleText = env.document.getElementById('bep-app-style').textContent;
+  assert.ok(styleText.includes('html[data-bep-page="inner"]:not([data-bep-razorpay-active="1"])'));
+
+  // 2) Razorpay inline checkout overlay opens and locks body overflow -> script backs off completely
+  rzpContainer = new FakeElement('div', { class: 'razorpay-container' });
+  const rzpIframe = new FakeElement('iframe', { src: 'https://api.razorpay.com/v1/checkout/public', class: 'razorpay-checkout-frame' });
+  rzpContainer.appendChild(rzpIframe);
+  env.document.body.appendChild(rzpContainer);
+  env.document.body.style.overflow = 'hidden';
+
+  res = env.run();
+  assert.equal(res.razorpayActive, true);
+  assert.equal(env.document.documentElement.getAttribute('data-bep-razorpay-active'), '1');
+  assert.equal(env.document.body.style.overflow, 'hidden', 'Must preserve body overflow locked by Razorpay');
+
+  // 3) Razorpay closes -> data-bep-razorpay-active cleared cleanly
+  env.document.body.removeChild(rzpContainer);
+  res = env.run();
+  assert.equal(res.razorpayActive, false);
+  assert.equal(env.document.documentElement.getAttribute('data-bep-razorpay-active'), null);
+});
+
+test('Home removes Breaking News container, stale chrome, and preceding blank spacers while keeping inner articles untouched and 11 tiles intact', () => {
+  let wrapper;
+  let breaking;
+  let staleTop;
+  let spacerBr;
+  let grid;
+  const env = createDocumentEnvironment({
+    setup: (ctx) => {
+      const { body } = ctx;
+      wrapper = new FakeElement('div', { class: 'news-widget-outer', style: 'margin:16px;padding:12px;' });
+      breaking = new FakeElement('div', { class: 'breaking-news-box' });
+      staleTop = new FakeElement('div', { class: 'bep-breaking-top' });
+      staleTop.appendChild(new FakeElement('span', { class: 'bep-breaking-badge' }, 'BREAKING NEWS'));
+      breaking.appendChild(staleTop);
+      breaking.appendChild(
+        new FakeElement('a', { href: 'https://www.banglaexampreparation.in/2026/01/notice.html' }, 'DLSA Kolkata Recruitment 2026')
+      );
+      wrapper.appendChild(breaking);
+      body.appendChild(wrapper);
+
+      const html2 = new FakeElement('div', { id: 'HTML2' });
+      spacerBr = new FakeElement('br');
+      html2.appendChild(spacerBr);
+      grid = new FakeElement('div', { class: 'grid grid-cols-2' });
+      const titles = [
+        ['https://www.banglaexampreparation.in/p/jenpas-ug-2026.html', 'JENPAS-UG 2026'],
+        ['https://www.banglaexampreparation.in/p/anm-gnm-2026.html', 'ANM GNM 2026'],
+        ['https://www.banglaexampreparation.in/p/culet-2026.html', 'CULET 2026'],
+        ['https://www.banglaexampreparation.in/p/jeca-2026.html', 'JECA 2026'],
+        ['https://www.banglaexampreparation.in/p/jelet-2026.html', 'JELET 2026'],
+        ['https://www.banglaexampreparation.in/p/jemscn-2026.html', 'JEMScN 2026'],
+        ['https://www.banglaexampreparation.in/p/jepbn-2026.html', 'JEPBN 2026'],
+        ['https://www.banglaexampreparation.in/p/aibe-21-2026.html', 'AIBE (21) 2026'],
+        ['https://www.banglaexampreparation.in/p/pharmacist.html', 'Pharmacist Grade-III MockTest'],
+        ['https://www.banglaexampreparation.in/p/wb-cho.html', 'WB CHO MockTest'],
+        ['https://www.banglaexampreparation.in/p/norcet-12.html', 'NORCET 12 MockTest'],
+      ];
+      titles.forEach(([href, title]) => {
+        grid.appendChild(new FakeElement('a', { href }, title));
+      });
+      html2.appendChild(grid);
+      body.appendChild(html2);
+    },
+  });
+
+  const res = env.run();
+  assert.equal(res.breakingHidden, true);
+  assert.equal(res.breakingStyled, false);
+  assert.equal(res.styledCourses, 11);
+
+  // Breaking news box AND its pure wrapper ancestor are collapsed completely with zero height/margin/padding
+  assert.equal(breaking.getAttribute('data-bep-hide'), 'breaking');
+  assert.equal(breaking.style.getPropertyValue('display'), 'none');
+  assert.equal(breaking.style.getPropertyValue('height'), '0');
+  assert.equal(breaking.style.getPropertyValue('margin'), '0');
+  assert.equal(breaking.style.getPropertyValue('padding'), '0');
+  assert.equal(wrapper.getAttribute('data-bep-hide'), 'breaking');
+  assert.equal(wrapper.style.getPropertyValue('display'), 'none');
+  assert.equal(wrapper.style.getPropertyValue('margin'), '0');
+  assert.equal(wrapper.style.getPropertyValue('padding'), '0');
+  assert.equal(env.document.querySelector('.bep-breaking-top'), null);
+  assert.equal(env.document.querySelector('.bep-breaking-badge'), null);
+  assert.equal(env.document.querySelector('.bep-breaking-chevron'), null);
+
+  // Blank spacer directly before Mock Test Series heading is collapsed
+  assert.ok(spacerBr.classList.contains('bep-empty-spacer'));
+  assert.equal(spacerBr.style.getPropertyValue('display'), 'none');
+
+  // Heading sits cleanly at top with compact 6px spacing and all 11 course tiles stay styled & linked
+  const styleText = env.document.getElementById('bep-app-style').textContent;
+  assert.ok(styleText.includes('padding-top:0!important'));
+  assert.ok(styleText.includes('padding:6px 12px 10px 12px!important'));
+  assert.ok(styleText.includes('html[data-bep-page="home"] [data-bep-hide="breaking"]'));
+  assert.equal(grid.querySelectorAll('.bep-course-card').length, 11);
+
+  // Repeated runs remain idempotent
+  const res2 = env.run();
+  assert.equal(res2.styledCourses, 11);
+  assert.equal(res2.breakingStyled, false);
+  assert.equal(env.document.querySelector('.bep-breaking-badge'), null);
+
+  // Inner article page MUST keep its own content / breaking-related markup untouched
+  let articleBody;
+  const articleEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/2026/01/dlsa-notice.html',
+    setup: ({ body }) => {
+      articleBody = new FakeElement('div', { class: 'breaking-news-box' }, 'Breaking News: Full Article Content');
+      body.appendChild(articleBody);
+    },
+  });
+  const articleRes = articleEnv.run();
+  assert.equal(articleRes.isHome, false);
+  assert.equal(articleRes.breakingHidden, false);
+  assert.equal(articleBody.getAttribute('data-bep-hide'), null);
+  assert.notEqual(articleBody.style.getPropertyValue('display'), 'none');
+});
+
+test('Home eliminates blank strip across EXACT live Blogger nested wrappers (container, min-h-screen, #header, main.p-4, #main-widgets, #HTML1, #HTML2 .widget-content.mt-6) including delayed mutations', () => {
+  let container;
+  let minHScreen;
+  let headerSection;
+  let mainEl;
+  let mainWidgets;
+  let html1;
+  let html1Card;
+  let ticker;
+  let html2;
+  let html2Content;
+  let grid;
+  const expectedHrefs = [
+    'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    'https://www.banglaexampreparation.in/p/blog-page_570.html',
+    'https://www.banglaexampreparation.in/p/blog-page_78.html',
+    'https://www.banglaexampreparation.in/p/blog-page_845.html',
+    'https://www.banglaexampreparation.in/p/blog-page_684.html',
+    'https://www.banglaexampreparation.in/p/banglaexampreparation-jemscn-mock-test.html',
+    'https://www.banglaexampreparation.in/p/jepbn-2026-free-mocktest.html',
+    'https://www.banglaexampreparation.in/p/banglaexampreparation-aibe-20-2025-mock.html',
+    'https://www.banglaexampreparation.in/p/banglaexampreparation-pharmacist-grade.html',
+    'https://www.banglaexampreparation.in/p/blog-page_241.html',
+    'https://www.banglaexampreparation.in/p/blog-page_329.html',
+  ];
+  const titles = [
+    'JENPAS-UG 2026', 'ANM GNM 2026', 'CULET 2026', 'JECA 2026',
+    'JELET 2026', 'JEMScN 2026', 'JEPBN 2026', 'AIBE (21) 2026',
+    'Pharmacist Grade-III MockTest', 'WB CHO MockTest', 'NORCET 12 MockTest',
+  ];
+
+  const env = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/?m=1',
+    setup: ({ body }) => {
+      container = new FakeElement('div', { class: 'container mx-auto max-w-5xl' });
+      minHScreen = new FakeElement('div', { class: 'bg-white shadow-xl min-h-screen' });
+
+      headerSection = new FakeElement('div', { id: 'header', class: 'header section' });
+      const headerWidget = new FakeElement('div', { id: 'Header1', class: 'widget Header' });
+      headerWidget.appendChild(new FakeElement('header', { class: 'p-4 bg-gray-800 sticky top-0' }, 'BanglaExampreparation'));
+      headerSection.appendChild(headerWidget);
+      minHScreen.appendChild(headerSection);
+
+      mainEl = new FakeElement('main', { class: 'p-4 md:p-6 lg:p-8', style: 'padding-top:16px;' });
+      mainWidgets = new FakeElement('div', { id: 'main-widgets', class: 'section', style: 'margin-top:12px;padding-top:8px;' });
+
+      // Exact live Breaking News #HTML1 structure (label is "BREAKING", NOT "BREAKING NEWS")
+      html1 = new FakeElement('div', { id: 'HTML1', class: 'widget HTML', style: 'margin-top:8px;padding-top:8px;' });
+      const html1Content = new FakeElement('div', { class: 'widget-content' });
+      html1Card = new FakeElement('div', { class: 'flex items-center bg-white p-2 rounded-xl shadow-lg border border-gray-200', style: 'padding:8px;border:1px solid #e5e7eb;' });
+      const badge = new FakeElement('span', { class: 'breaking-badge bg-red-600' }, 'BREAKING');
+      const headlineWin = new FakeElement('div', { class: 'headline-window h-6' });
+      ticker = new FakeElement('div', { id: 'breaking-ticker', class: 'ticker-wrap' });
+      const tickerMove = new FakeElement('div', { id: 'ticker-move-container', class: 'ticker-move' });
+      tickerMove.appendChild(new FakeElement('a', { href: '#recent-posts-title' }, 'সর্বশেষ পোস্ট দেখুন'));
+      ticker.appendChild(tickerMove);
+      headlineWin.appendChild(ticker);
+      html1Card.appendChild(badge);
+      html1Card.appendChild(headlineWin);
+      html1Content.appendChild(html1Card);
+      html1.appendChild(html1Content);
+      mainWidgets.appendChild(html1);
+
+      // Exact live #HTML2 with .mt-6 (24px top margin!)
+      html2 = new FakeElement('div', { id: 'HTML2', class: 'widget HTML' });
+      html2Content = new FakeElement('div', { class: 'widget-content mt-6', style: 'margin-top:24px;' });
+      grid = new FakeElement('div', { class: 'grid grid-cols-2 md:grid-cols-4 gap-4' });
+      expectedHrefs.forEach((href, idx) => {
+        grid.appendChild(new FakeElement('a', { href }, titles[idx]));
+      });
+      html2Content.appendChild(grid);
+      html2.appendChild(html2Content);
+      mainWidgets.appendChild(html2);
+
+      mainEl.appendChild(mainWidgets);
+      minHScreen.appendChild(mainEl);
+      container.appendChild(minHScreen);
+      body.appendChild(container);
+    },
+  });
+
+  const res = env.run();
+  assert.equal(res.isHome, true);
+  assert.equal(res.breakingHidden, true);
+  assert.equal(res.styledCourses, 11);
+
+  // Header wrapper, #HTML1, AND its inner white p-2/border breaking card MUST all be collapsed
+  assert.equal(headerSection.getAttribute('data-bep-hide'), 'header');
+  assert.equal(html1.getAttribute('data-bep-hide'), 'breaking');
+  assert.equal(html1.style.getPropertyValue('display'), 'none');
+  assert.equal(html1.style.getPropertyValue('height'), '0');
+  assert.equal(html1.style.getPropertyValue('margin'), '0');
+  assert.equal(html1.style.getPropertyValue('padding'), '0');
+  assert.equal(html1Card.style.getPropertyValue('display'), 'none');
+  assert.equal(html1Card.style.getPropertyValue('padding'), '0');
+  assert.equal(html1Card.style.getPropertyValue('border'), '0');
+  assert.equal(ticker.style.getPropertyValue('display'), 'none');
+
+  // Every ancestor between #bep-mock-test-heading and <body> MUST have 0 top margin/padding/border
+  for (const [name, node] of [
+    ['container', container],
+    ['minHScreen', minHScreen],
+    ['main', mainEl],
+    ['mainWidgets', mainWidgets],
+    ['html2', html2],
+    ['html2Content', html2Content],
+  ]) {
+    assert.equal(node.style.getPropertyValue('margin-top'), '0', `${name} margin-top must be 0`);
+    assert.equal(node.style.getPropertyValue('padding-top'), '0', `${name} padding-top must be 0`);
+    assert.equal(node.style.getPropertyValue('border-top'), '0', `${name} border-top must be 0`);
+  }
+  assert.equal(minHScreen.style.getPropertyValue('min-height'), '0');
+
+  // Stylesheet explicitly covers main.p-4, #main-widgets, #HTML1, #HTML2 .widget-content.mt-6, and 6px heading padding
+  const styleText = env.document.getElementById('bep-app-style').textContent;
+  assert.ok(styleText.includes('html[data-bep-page="home"] body > .container main'));
+  assert.ok(styleText.includes('html[data-bep-page="home"] #main-widgets'));
+  assert.ok(styleText.includes('html[data-bep-page="home"] #HTML1'));
+  assert.ok(styleText.includes('html[data-bep-page="home"] #HTML2 .widget-content.mt-6'));
+  assert.ok(styleText.includes('padding:6px 12px 10px 12px!important'));
+  assert.ok(!styleText.includes('translateY(-'), 'Must NEVER use negative translation');
+
+  // Simulate delayed empty wrapper injection + site mutating margin-top/padding-top back on
+  const delayedSpacer = new FakeElement('div', { class: 'empty-banner-slot', style: 'height:60px;margin:16px;' }, '   ');
+  mainWidgets.insertBefore(delayedSpacer, html2);
+  mainEl.style.setProperty('padding-top', '16px');
+  html2Content.style.setProperty('margin-top', '24px');
+
+  env.run();
+  assert.equal(delayedSpacer.style.getPropertyValue('display'), 'none');
+  assert.equal(delayedSpacer.style.getPropertyValue('height'), '0');
+  assert.equal(mainEl.style.getPropertyValue('padding-top'), '0');
+  assert.equal(html2Content.style.getPropertyValue('margin-top'), '0');
+
+  // All 11 course links, icons, and exact hrefs remain 100% preserved
+  const cards = grid.querySelectorAll('.bep-course-card');
+  assert.equal(cards.length, 11);
+  cards.forEach((card, idx) => {
+    assert.equal(card.getAttribute('href'), expectedHrefs[idx], `href mismatch on card #${idx}`);
+  });
+});
+
+// ---- Duplicate paywall suppression (one-shot explicit checkout handoff) ----
+function extractClearCheckoutJs() {
+  const m = kotlinSrc.match(
+    /val CLEAR_CHECKOUT_TRANSITION_JS: String =\s*"""([\s\S]*?)"""\s*\.trimIndent\(\)/
+  );
+  assert.ok(m, 'Could not extract CLEAR_CHECKOUT_TRANSITION_JS');
+  return m[1];
+}
+
+test('Checkout transition: explicit course Pay Now suppresses redundant 2nd modal, guards rapid taps, and reveals Razorpay', () => {
+  const sharedSession = new Map();
+  let coursePayBtn;
+  let courseLink2;
+  let sitePayCalls = 0;
+
+  const courseEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: sharedSession,
+    setup: ({ body }) => {
+      const card = new FakeElement('div');
+      card.appendChild(new FakeElement('h3', {}, 'JENPAS 2026 Special Mock Test 2'));
+      courseLink2 = new FakeElement('a', { href: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html' }, 'Click Here');
+      card.appendChild(courseLink2);
+      body.appendChild(card);
+
+      const dlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      coursePayBtn = new FakeElement('button', { id: 'pass-pay', type: 'button' }, 'Pay ₹199 Now');
+      coursePayBtn.addEventListener('click', () => { sitePayCalls++; });
+      dlg.appendChild(coursePayBtn);
+      dlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      dlg.appendChild(new FakeElement('button', { id: 'pass-close' }, 'Close'));
+      body.appendChild(dlg);
+    },
+  });
+  courseEnv.seedSession();
+  const cRes = courseEnv.run();
+  assert.equal(cRes.checkoutTransitionActive, false);
+
+  // User taps Test 2, then explicitly taps Pay ₹199 Now ONCE, then rapidly double-taps
+  courseLink2.click();
+  coursePayBtn.click();
+  assert.equal(sitePayCalls, 1, 'First explicit Pay click MUST reach site handler');
+  assert.equal(coursePayBtn.getAttribute('data-bep-pay-busy'), '1');
+  assert.ok(sharedSession.has('__bep_app_pending_checkout_v1'), 'One-shot record must be saved');
+
+  coursePayBtn.click();
+  assert.equal(sitePayCalls, 1, 'Rapid duplicate Pay click MUST be blocked');
+
+  // Now protected test page opens with #bep-pay (auto-start proven)
+  let testPayBtn;
+  let testDlg;
+  const testEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: sharedSession,
+    setup: ({ body }) => {
+      const prot = new FakeElement('section', { 'data-bep-protected': '1' });
+      prot.appendChild(new FakeElement('p', { id: 'pass-note' }, ''));
+      body.appendChild(prot);
+      testDlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      testPayBtn = new FakeElement('button', { id: 'pass-pay', type: 'button' }, 'Pay ₹199 Now');
+      testPayBtn.disabled = true;
+      testDlg.appendChild(testPayBtn);
+      testDlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      testDlg.appendChild(new FakeElement('button', { id: 'pass-close' }, 'Close'));
+      body.appendChild(testDlg);
+    },
+  });
+  testEnv.seedSession();
+  const tRes = testEnv.run();
+  assert.equal(tRes.checkoutTransitionActive, true);
+  assert.equal(tRes.checkoutTransitionReason, 'proven_bep_pay');
+  assert.equal(testEnv.document.documentElement.getAttribute('data-bep-checkout-transition'), '1');
+  assert.ok(testEnv.document.getElementById('bep-checkout-transition-pill'), 'Compact transition message must appear');
+  // Dialog is still open/intact for site JS (never closed or removed by app script)
+  assert.equal(testDlg.open, true);
+
+  // Even after site strips #bep-pay with history.replaceState, auto-start remains suppressed
+  testEnv.location.hash = '';
+  const tRes2 = testEnv.run();
+  assert.equal(tRes2.checkoutTransitionActive, true);
+
+  // Razorpay opens -> clears suppression and one-shot state immediately, Razorpay untouched
+  const rzp = new FakeElement('div', { class: 'razorpay-container' });
+  testEnv.document.body.appendChild(rzp);
+  const tRes3 = testEnv.run();
+  assert.equal(tRes3.razorpayActive, true);
+  assert.equal(tRes3.checkoutTransitionActive, false);
+  assert.equal(tRes3.checkoutTransitionReason, 'razorpay_opened');
+  assert.equal(testEnv.document.documentElement.getAttribute('data-bep-checkout-transition'), null);
+  assert.equal(testEnv.document.getElementById('bep-checkout-transition-pill'), null);
+  assert.equal(sharedSession.has('__bep_app_pending_checkout_v1'), false);
+});
+
+test('Checkout transition: direct paid link, different course referrer, and expired record NEVER suppress paywall', () => {
+  // 1) Direct paid link (no prior explicit course Pay click)
+  const directEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    setup: ({ body }) => {
+      body.appendChild(new FakeElement('section', { 'data-bep-protected': '1' }));
+      const dlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      dlg.appendChild(new FakeElement('button', { id: 'pass-pay' }, 'Pay ₹199 Now'));
+      dlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      body.appendChild(dlg);
+    },
+  });
+  const directRes = directEnv.run();
+  assert.equal(directRes.checkoutTransitionActive, false);
+  assert.equal(directRes.checkoutTransitionReason, 'direct_link');
+  assert.equal(directEnv.document.documentElement.getAttribute('data-bep-checkout-transition'), null);
+
+  // 2) Different course referrer mismatch
+  const wrongCourseSession = new Map();
+  wrongCourseSession.set('__bep_app_pending_checkout_v1', JSON.stringify({
+    v: 1,
+    origin: 'https://www.banglaexampreparation.in',
+    coursePath: '/p/blog-page_15.html',
+    testPath: '/p/jenpas-ug-body-font-family-hind_12.html',
+    stage: 'clicked',
+    expiresAt: Date.now() + 10000,
+  }));
+  const wrongCourseEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_329.html',
+    sharedSessionStorage: wrongCourseSession,
+    setup: ({ body }) => {
+      body.appendChild(new FakeElement('section', { 'data-bep-protected': '1' }));
+      const dlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      dlg.appendChild(new FakeElement('button', { id: 'pass-pay' }, 'Pay ₹199 Now'));
+      dlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      body.appendChild(dlg);
+    },
+  });
+  const wrongRes = wrongCourseEnv.run();
+  assert.equal(wrongRes.checkoutTransitionActive, false);
+  assert.equal(wrongRes.checkoutTransitionReason, 'mismatch');
+  assert.equal(wrongCourseSession.has('__bep_app_pending_checkout_v1'), false);
+
+  // 3) Expired pending checkout
+  const expiredSession = new Map();
+  expiredSession.set('__bep_app_pending_checkout_v1', JSON.stringify({
+    v: 1,
+    origin: 'https://www.banglaexampreparation.in',
+    coursePath: '/p/blog-page_15.html',
+    testPath: '/p/jenpas-ug-body-font-family-hind_12.html',
+    stage: 'clicked',
+    expiresAt: Date.now() - 1000,
+  }));
+  const expEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: expiredSession,
+    setup: ({ body }) => {
+      body.appendChild(new FakeElement('section', { 'data-bep-protected': '1' }));
+      const dlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      dlg.appendChild(new FakeElement('button', { id: 'pass-pay' }, 'Pay ₹199 Now'));
+      dlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      body.appendChild(dlg);
+    },
+  });
+  const expRes = expEnv.run();
+  assert.equal(expRes.checkoutTransitionActive, false);
+  assert.equal(expiredSession.has('__bep_app_pending_checkout_v1'), false);
+});
+
+test('Checkout transition: error, silent exit, already entitled, auth required, and back/cancel restore actionable UI immediately', () => {
+  const makeSession = () => {
+    const m = new Map();
+    m.set('__bep_app_pending_checkout_v1', JSON.stringify({
+      v: 1,
+      origin: 'https://www.banglaexampreparation.in',
+      coursePath: '/p/blog-page_15.html',
+      testPath: '/p/jenpas-ug-body-font-family-hind_12.html',
+      stage: 'clicked',
+      expiresAt: Date.now() + 10000,
+    }));
+    return m;
+  };
+
+  // 1) Error written to #pass-msg restores paywall immediately
+  const errSess = makeSession();
+  const errEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: errSess,
+    setup: ({ body }) => {
+      body.appendChild(new FakeElement('section', { 'data-bep-protected': '1' }));
+      const dlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      dlg.appendChild(new FakeElement('button', { id: 'pass-pay' }, 'Pay ₹199 Now'));
+      dlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      body.appendChild(dlg);
+    },
+  });
+  assert.equal(errEnv.run().checkoutTransitionActive, true);
+  errEnv.document.getElementById('pass-msg').textContent = 'Checkout could not load. Please retry.';
+  const errAfter = errEnv.run();
+  assert.equal(errAfter.checkoutTransitionActive, false);
+  assert.equal(errAfter.checkoutTransitionReason, 'error_restored');
+  assert.equal(errEnv.document.documentElement.getAttribute('data-bep-checkout-transition'), null);
+
+  // 2) Already entitled (test iframe loaded) clears transition immediately
+  const entSess = makeSession();
+  const entEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: entSess,
+    setup: ({ body }) => {
+      const prot = new FakeElement('section', { 'data-bep-protected': '1' });
+      prot.appendChild(new FakeElement('iframe', { title: 'Premium mock test' }));
+      body.appendChild(prot);
+    },
+  });
+  const entRes = entEnv.run();
+  assert.equal(entRes.checkoutTransitionActive, false);
+  assert.equal(entRes.checkoutTransitionReason, 'already_entitled');
+  assert.equal(entSess.has('__bep_app_pending_checkout_v1'), false);
+
+  // 3) Auth required (dialog#bep-account[open]) clears transition immediately
+  const authSess = makeSession();
+  const authEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: authSess,
+    setup: ({ body }) => {
+      body.appendChild(new FakeElement('section', { 'data-bep-protected': '1' }));
+      body.appendChild(new FakeElement('dialog', { id: 'bep-account', open: '' }));
+    },
+  });
+  const authRes = authEnv.run();
+  assert.equal(authRes.checkoutTransitionActive, false);
+  assert.equal(authRes.checkoutTransitionReason, 'auth_required');
+  assert.equal(authSess.has('__bep_app_pending_checkout_v1'), false);
+
+  // 4) Silent exit (pay.disabled returns false without Razorpay) clears via timer
+  const silentSess = makeSession();
+  let silentPay;
+  const silentEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: silentSess,
+    setup: ({ body }) => {
+      body.appendChild(new FakeElement('section', { 'data-bep-protected': '1' }));
+      const dlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      silentPay = new FakeElement('button', { id: 'pass-pay' }, 'Pay ₹199 Now');
+      silentPay.disabled = true;
+      dlg.appendChild(silentPay);
+      dlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      body.appendChild(dlg);
+    },
+  });
+  assert.equal(silentEnv.run().checkoutTransitionActive, true);
+  silentPay.disabled = false;
+  silentEnv.run();
+  silentEnv.flushTimers();
+  assert.equal(silentEnv.document.documentElement.getAttribute('data-bep-checkout-transition'), null);
+  assert.equal(silentSess.has('__bep_app_pending_checkout_v1'), false);
+
+  // 5) Back / CLEAR_CHECKOUT_TRANSITION_JS clears pill, attribute, and sessionStorage
+  const clearSess = makeSession();
+  const clearEnv = createDocumentEnvironment({
+    url: 'https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay',
+    referrer: 'https://www.banglaexampreparation.in/p/blog-page_15.html',
+    sharedSessionStorage: clearSess,
+    setup: ({ body }) => {
+      body.appendChild(new FakeElement('section', { 'data-bep-protected': '1' }));
+      const dlg = new FakeElement('dialog', { id: 'pass-dialog', open: '' });
+      dlg.appendChild(new FakeElement('button', { id: 'pass-pay' }, 'Pay ₹199 Now'));
+      dlg.appendChild(new FakeElement('p', { id: 'pass-msg' }, ''));
+      body.appendChild(dlg);
+    },
+  });
+  assert.equal(clearEnv.run().checkoutTransitionActive, true);
+  clearEnv.runJs(extractClearCheckoutJs());
+  assert.equal(clearEnv.document.documentElement.getAttribute('data-bep-checkout-transition'), null);
+  assert.equal(clearEnv.document.getElementById('bep-checkout-transition-pill'), null);
+  assert.equal(clearSess.has('__bep_app_pending_checkout_v1'), false);
+});
+
+

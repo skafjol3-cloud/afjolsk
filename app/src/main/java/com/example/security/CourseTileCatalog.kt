@@ -22,20 +22,41 @@ object CourseTileCatalog {
     val accentHex: String,
   )
 
+  val COURSE_PALETTES: Map<String, CardPalette> =
+    mapOf(
+      "jenpas_ug" to CardPalette("teal", "#e7f8f5", "#e7f8f5", "#b7e4dc", "#087d79", "#087d79"),
+      "anm_gnm" to CardPalette("pink", "#fff0f5", "#fff0f5", "#f3cad8", "#d34b78", "#d34b78"),
+      "culet" to CardPalette("purple", "#f2edff", "#f2edff", "#d4c8f2", "#7755c8", "#7755c8"),
+      "jeca" to CardPalette("blue", "#edf3ff", "#edf3ff", "#c4d4f5", "#3168d0", "#3168d0"),
+      "jelet" to CardPalette("amber", "#fff6e4", "#fff6e4", "#efd4a6", "#c77d19", "#c77d19"),
+      "jemscn" to CardPalette("cyan", "#eaf8fe", "#eaf8fe", "#b6e0ef", "#147f9c", "#147f9c"),
+      "jepbn" to CardPalette("green", "#eaf8f0", "#eaf8f0", "#b8e1c8", "#228a5a", "#228a5a"),
+      "aibe" to CardPalette("purple", "#f3edff", "#f3edff", "#d4c7f2", "#7852d0", "#7852d0"),
+      "pharmacist" to CardPalette("amber", "#fff7e5", "#fff7e5", "#eed3a5", "#c17b19", "#c17b19"),
+      "wb_cho" to CardPalette("coral", "#fff0ef", "#fff0ef", "#f2c6c8", "#cf4e54", "#cf4e54"),
+      "norcet" to CardPalette("teal", "#e7f8f5", "#e7f8f5", "#b7e4dc", "#087d79", "#087d79"),
+    )
+
+  val DEFAULT_PALETTE: CardPalette =
+    CardPalette("teal", "#e7f8f5", "#e7f8f5", "#b7e4dc", "#087d79", "#087d79")
+
   val PALETTES: List<CardPalette> =
     listOf(
-      CardPalette("teal", "#E6FAF6", "#D5F5EF", "#8DDCCF", "#0F766E", "#0F766E"),
-      CardPalette("blue", "#EEF5FF", "#DAE9FF", "#A3C7FA", "#2563EB", "#1D4ED8"),
-      CardPalette("indigo", "#F2ECFE", "#E7E0FC", "#C2B2F5", "#6D28D9", "#5B21B6"),
-      CardPalette("amber", "#FFF7E8", "#FFF0D5", "#F3C97F", "#D97706", "#B45309"),
-      CardPalette("rose", "#FEF0F2", "#FCE4E7", "#F2AFB9", "#E11D48", "#BE123C"),
+      COURSE_PALETTES.getValue("jenpas_ug"),
+      COURSE_PALETTES.getValue("anm_gnm"),
+      COURSE_PALETTES.getValue("culet"),
+      COURSE_PALETTES.getValue("jeca"),
+      COURSE_PALETTES.getValue("jelet"),
     )
 
   enum class IconKind {
-    MEDICAL,
-    PHARMACY,
-    LAW,
-    TECH,
+    CROSS,
+    HEART,
+    SCALES,
+    COMPUTER,
+    GEAR,
+    PULSE,
+    PILL,
     BOOK,
   }
 
@@ -50,57 +71,57 @@ object CourseTileCatalog {
     listOf(
       CourseMatcher(
         id = "jenpas_ug",
-        iconKind = IconKind.MEDICAL,
+        iconKind = IconKind.CROSS,
         patterns = listOf(Regex("\\bjenpas(?:[-\\s]*ug)?\\b")),
       ),
       CourseMatcher(
         id = "anm_gnm",
-        iconKind = IconKind.MEDICAL,
+        iconKind = IconKind.HEART,
         patterns = listOf(Regex("\\banm\\s*(?:&|and|[-/])?\\s*gnm\\b")),
       ),
       CourseMatcher(
         id = "culet",
-        iconKind = IconKind.LAW,
+        iconKind = IconKind.SCALES,
         patterns = listOf(Regex("\\bculet\\b")),
       ),
       CourseMatcher(
         id = "jeca",
-        iconKind = IconKind.TECH,
+        iconKind = IconKind.COMPUTER,
         patterns = listOf(Regex("\\bjeca\\b")),
       ),
       CourseMatcher(
         id = "jelet",
-        iconKind = IconKind.TECH,
+        iconKind = IconKind.GEAR,
         patterns = listOf(Regex("\\bjelet\\b")),
       ),
       CourseMatcher(
         id = "jemscn",
-        iconKind = IconKind.MEDICAL,
+        iconKind = IconKind.PULSE,
         patterns = listOf(Regex("\\bjemscn\\b")),
       ),
       CourseMatcher(
         id = "jepbn",
-        iconKind = IconKind.MEDICAL,
+        iconKind = IconKind.CROSS,
         patterns = listOf(Regex("\\bjepbn\\b")),
       ),
       CourseMatcher(
         id = "aibe",
-        iconKind = IconKind.LAW,
+        iconKind = IconKind.SCALES,
         patterns = listOf(Regex("\\baibe(?:\\s*\\(?\\d+\\)?)?\\b")),
       ),
       CourseMatcher(
         id = "pharmacist",
-        iconKind = IconKind.PHARMACY,
+        iconKind = IconKind.PILL,
         patterns = listOf(Regex("\\bpharmacist\\b")),
       ),
       CourseMatcher(
         id = "wb_cho",
-        iconKind = IconKind.MEDICAL,
+        iconKind = IconKind.HEART,
         patterns = listOf(Regex("\\bwb\\s*cho\\b")),
       ),
       CourseMatcher(
         id = "norcet",
-        iconKind = IconKind.MEDICAL,
+        iconKind = IconKind.PULSE,
         patterns = listOf(Regex("\\bnorcet\\b")),
       ),
     )
@@ -149,6 +170,11 @@ object CourseTileCatalog {
       }
     }
     return null
+  }
+
+  fun paletteForCourseId(courseId: String?): CardPalette {
+    if (courseId.isNullOrBlank()) return DEFAULT_PALETTE
+    return COURSE_PALETTES[courseId] ?: DEFAULT_PALETTE
   }
 
   fun paletteForIndex(index: Int): CardPalette {

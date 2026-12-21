@@ -52,35 +52,79 @@ class CourseTileAndPresentationTest {
   }
 
   @Test
-  fun palettesAlternateAcrossRequestedFivePastelColors() {
-    val expectedEnds = listOf("#D5F5EF", "#DAE9FF", "#E7E0FC", "#FFF0D5", "#FCE4E7")
-    expectedEnds.forEachIndexed { idx, expectedHex ->
-      assertEquals(expectedHex, CourseTileCatalog.paletteForIndex(idx).gradientEnd)
+  fun coursePalettesMatchOwnerApprovedColorMapByCourseIdentity() {
+    val expected =
+      mapOf(
+        "jenpas_ug" to Triple("#087d79", "#e7f8f5", CourseTileCatalog.IconKind.CROSS),
+        "anm_gnm" to Triple("#d34b78", "#fff0f5", CourseTileCatalog.IconKind.HEART),
+        "culet" to Triple("#7755c8", "#f2edff", CourseTileCatalog.IconKind.SCALES),
+        "jeca" to Triple("#3168d0", "#edf3ff", CourseTileCatalog.IconKind.COMPUTER),
+        "jelet" to Triple("#c77d19", "#fff6e4", CourseTileCatalog.IconKind.GEAR),
+        "jemscn" to Triple("#147f9c", "#eaf8fe", CourseTileCatalog.IconKind.PULSE),
+        "jepbn" to Triple("#228a5a", "#eaf8f0", CourseTileCatalog.IconKind.CROSS),
+        "aibe" to Triple("#7852d0", "#f3edff", CourseTileCatalog.IconKind.SCALES),
+        "pharmacist" to Triple("#c17b19", "#fff7e5", CourseTileCatalog.IconKind.PILL),
+        "wb_cho" to Triple("#cf4e54", "#fff0ef", CourseTileCatalog.IconKind.HEART),
+        "norcet" to Triple("#087d79", "#e7f8f5", CourseTileCatalog.IconKind.PULSE),
+      )
+    assertEquals(11, expected.size)
+    expected.forEach { (id, spec) ->
+      val (accent, bg, iconKind) = spec
+      val palette = CourseTileCatalog.paletteForCourseId(id)
+      assertEquals("Accent mismatch for $id", accent, palette.accentHex)
+      assertEquals("Icon bg mismatch for $id", accent, palette.iconBgHex)
+      assertEquals("Pastel bg mismatch for $id", bg, palette.gradientEnd)
+      val matcher = CourseTileCatalog.MATCHERS.first { it.id == id }
+      assertEquals("Icon mismatch for $id", iconKind, matcher.iconKind)
     }
-    // Wraparound for tile #6 (index 5) -> teal
-    assertEquals("#D5F5EF", CourseTileCatalog.paletteForIndex(5).gradientEnd)
   }
 
   @Test
   fun presentationScript_containsRequiredDesignTokensAndLoopGuards() {
     val js = AppPresentationScript.buildInjectScript(blockOptionalTrackers = true)
 
-    // Clean white full-width rounded card design tokens
-    assertTrue(js.contains("#FFFFFF"))
+    // Owner-approved Modern pastel catalog design tokens
+    assertTrue(js.contains("#f3f6fa"))
+    assertTrue(js.contains("#102a3a"))
+    assertTrue(js.contains("#087e79"))
     assertTrue(js.contains("Mock Test Series"))
+    assertTrue(js.contains("19.5px"))
     assertTrue(js.contains("repeat(2,minmax(0,1fr))"))
     assertTrue(js.contains("gap:12px"))
-    assertTrue(js.contains("padding:2px 12px"))
-    assertTrue(js.contains("min-height:88px"))
-    assertTrue(js.contains("border-radius:16px"))
-    assertTrue(js.contains("text-align:center"))
+    assertTrue(js.contains("padding:0 12px"))
+    assertTrue(js.contains("min-height:106px"))
+    assertTrue(js.contains("border-radius:15px"))
     assertTrue(js.contains("data-bep-fullwidth"))
-    assertTrue(js.contains("bep-course-card-new"))
+    assertTrue(js.contains("bep-card-icon-badge"))
+    assertTrue(js.contains("bep-card-chevron"))
     assertTrue(js.contains("bep-new-badge"))
     assertTrue(js.contains("bep-test-card"))
-    assertTrue(js.contains("bep-breaking-strip"))
-    assertTrue(js.contains("bep-breaking-badge"))
-    assertTrue(js.contains("BREAKING"))
+    // Breaking News completely removed from Android app Home ONLY (compact 6px heading spacing)
+    assertTrue(js.contains("data-bep-hide=\"breaking\""))
+    assertTrue(js.contains("hideHomeBreakingNews"))
+    assertTrue(js.contains("collapseHomeTopSpacing"))
+    assertTrue(js.contains("#HTML1"))
+    assertTrue(js.contains("#HTML2 .widget-content.mt-6"))
+    assertTrue(js.contains("padding-top:0!important"))
+    assertTrue(js.contains("padding:6px 12px 10px 12px!important"))
+    assertFalse(js.contains("max(118px,calc(3.4rem + 4.5em))"))
+    assertFalse(js.contains("styleBreakingNewsStrip"))
+    assertFalse(js.contains("applyBreakingCardStyles"))
+    // Exact 11-course identity pastel colors
+    listOf(
+      "#087d79", "#e7f8f5",
+      "#d34b78", "#fff0f5",
+      "#7755c8", "#f2edff",
+      "#3168d0", "#edf3ff",
+      "#c77d19", "#fff6e4",
+      "#147f9c", "#eaf8fe",
+      "#228a5a", "#eaf8f0",
+      "#7852d0", "#f3edff",
+      "#c17b19", "#fff7e5",
+      "#cf4e54", "#fff0ef",
+    ).forEach { hex ->
+      assertTrue("Missing color token $hex", js.contains(hex))
+    }
 
     // Inline !important enforcement & MutationObserver loop guard
     assertTrue(js.contains("style.setProperty"))

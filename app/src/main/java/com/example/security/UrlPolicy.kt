@@ -124,8 +124,8 @@ object UrlPolicy {
       } catch (_: Exception) {
         return false
       }
-    val path = uri.rawPath.orEmpty()
-    return path.isEmpty() || path == "/"
+    val path = uri.rawPath.orEmpty().lowercase(Locale.ROOT)
+    return path.isEmpty() || path == "/" || path == "/index.html" || path == "/index.php"
   }
 
   fun isCheckoutHost(host: String): Boolean {

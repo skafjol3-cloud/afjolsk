@@ -1,10 +1,11 @@
 package com.example.ui
 
+import com.example.news.RecentNewsUiState
 import com.example.security.UrlPolicy
 
 enum class BepTab {
   HOME,
-  COURSES,
+  RECENT_NEWS,
   ACCOUNT,
 }
 
@@ -78,6 +79,14 @@ data class BepHostUiState(
   val currentUrl: String = UrlPolicy.HOME_URL,
   val isHomePage: Boolean = true,
   val isExamOrCheckoutPage: Boolean = false,
+  val isRazorpayActive: Boolean = false,
+  val isCheckoutTransitionActive: Boolean = false,
+  val checkoutTransitionTestPath: String = "",
+  val checkoutTransitionCoursePath: String = "",
+  val checkoutTransitionExpiresAtMs: Long = 0L,
+  val isRecentNewsOpen: Boolean = false,
+  val openedFromRecentNews: Boolean = false,
+  val recentNewsState: RecentNewsUiState = RecentNewsUiState.Loading,
   val activeTab: BepTab = BepTab.HOME,
   val authState: AuthState = AuthState.LOADING,
   val isSignedIn: Boolean = false,
@@ -100,3 +109,29 @@ data class BepHostUiState(
   val pullToRefreshEnabled: Boolean = true,
   val hasAttemptedAutoLogin: Boolean = false,
 )
+
+/**
+ * Single authoritative rule for native Home / Recent News / Account bottom bar visibility.
+ *
+ * Higher-priority hides (Razorpay checkout, exam/checkout routes, checkout transition,
+ * fullscreen auth, IME) always win. Otherwise, the bar is shown ONLY on root destinations:
+ *   - Root Home catalog (and the Home-hosted signed-in Account modal)
+ *   - Native Recent News list screen
+ * It stays hidden on ALL inner course-series pages, mock tests, exam/question/review/result pages,
+ * and drill-down articles (including articles opened from Recent News).
+ */
+fun BepHostUiState.shouldShowBottomNav(isImeVisible: Boolean): Boolean {
+  if (
+    isRazorpayActive ||
+      isCheckoutTransitionActive ||
+      isExamOrCheckoutPage ||
+      isFullscreenAuthActive ||
+      isImeVisible
+  ) {
+    return false
+  }
+  if (isRecentNewsOpen) {
+    return true
+  }
+  return isHomePage && !openedFromRecentNews
+}

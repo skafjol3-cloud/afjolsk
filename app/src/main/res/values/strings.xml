@@ -38,7 +38,17 @@
     <string name="payment_scheme_whatsapp">WhatsApp Pay</string>
     <string name="nav_home">Home</string>
     <string name="nav_courses">Courses</string>
+    <string name="nav_recent_news">Recent News</string>
     <string name="nav_account">Account</string>
+    <string name="recent_news_title">Recent News</string>
+    <string name="recent_news_loading">Loading latest updates…</string>
+    <string name="recent_news_empty_title">No recent posts yet</string>
+    <string name="recent_news_empty_body">Check back shortly or tap Retry to fetch the latest posts from banglaexampreparation.in.</string>
+    <string name="recent_news_error_title">Couldn\'t load recent news</string>
+    <string name="recent_news_error_body">We had trouble loading the latest public posts. Please check your connection and try again.</string>
+    <string name="recent_news_offline_title">You appear to be offline</string>
+    <string name="recent_news_offline_body">Connect to mobile data or Wi-Fi, then tap Retry to see the latest updates.</string>
+    <string name="cd_refresh_news">Refresh recent news</string>
     <string name="cd_back">Back</string>
     <string name="cd_more_menu">More options</string>
     <string name="menu_privacy_policy">Privacy Policy</string>
@@ -57,4 +67,6 @@
     <string name="toast_policy_unavailable">This page isn\'t available from the current view yet. Try returning Home first.</string>
     <string name="toast_account_unavailable">Please wait for the home page to finish loading, then tap Account again.</string>
     <string name="toast_site_consent_unavailable">No separate website consent dialog is active while optional trackers are blocked.</string>
+    <string name="checkout_opening_title">Opening secure payment…</string>
+    <string name="checkout_opening_subtitle">Please wait while checkout loads</string>
 </resources>

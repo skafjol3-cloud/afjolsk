@@ -40,6 +40,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -524,6 +525,50 @@ fun PaymentReturnBanner(
             modifier = Modifier.size(20.dp),
           )
         }
+      }
+    }
+  }
+}
+
+@Composable
+fun CheckoutTransitionOverlay(visible: Boolean, modifier: Modifier = Modifier) {
+  if (!visible) return
+  Box(
+    modifier =
+      modifier
+        .fillMaxSize()
+        .background(BepWhite)
+        .testTag("checkout_transition_overlay"),
+    contentAlignment = Alignment.Center,
+  ) {
+    Surface(
+      shape = RoundedCornerShape(16.dp),
+      color = BepWhite,
+      shadowElevation = 2.dp,
+      modifier = Modifier.padding(horizontal = 24.dp),
+    ) {
+      Column(
+        modifier = Modifier.padding(horizontal = 28.dp, vertical = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        CircularProgressIndicator(
+          color = BepTeal,
+          strokeWidth = 3.dp,
+          modifier = Modifier.size(28.dp),
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+          text = stringResource(R.string.checkout_opening_title),
+          style = MaterialTheme.typography.titleMedium,
+          color = BepNavy,
+          fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+          text = stringResource(R.string.checkout_opening_subtitle),
+          style = MaterialTheme.typography.bodySmall,
+          color = Color(0xFF64748B),
+        )
       }
     }
   }

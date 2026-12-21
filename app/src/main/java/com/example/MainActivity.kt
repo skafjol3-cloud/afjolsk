@@ -14,11 +14,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,13 +50,16 @@ import com.example.security.UrlPolicy
 import com.example.ui.BepHostViewModel
 import com.example.ui.BepTab
 import com.example.ui.BepWebViewController
+import com.example.ui.shouldShowBottomNav
 import com.example.ui.components.BepBottomNavBar
 import com.example.ui.components.BepErrorView
 import com.example.ui.components.BepSplashOverlay
 import com.example.ui.components.BepTopBar
 import com.example.ui.components.BrowserCheckoutDialog
+import com.example.ui.components.CheckoutTransitionOverlay
 import com.example.ui.components.PaymentReturnBanner
 import com.example.ui.components.PrivacyPreferencesDialog
+import com.example.ui.components.RecentNewsScreen
 import com.example.ui.components.UpiConfirmDialog
 import com.example.ui.theme.BanglaExamPreparationTheme
 import com.example.ui.theme.BepCanvasBg
@@ -137,7 +135,7 @@ private fun BepHostScreen(
 
   val isImeVisible = WindowInsets.ime.getBottom(density) > 0
   val showTopBar = !uiState.isFullscreenAuthActive
-  val showBottomNav = !uiState.isExamOrCheckoutPage && !uiState.isFullscreenAuthActive && !isImeVisible
+  val showBottomNav = uiState.shouldShowBottomNav(isImeVisible = isImeVisible)
 
   val controller = remember(context) {
     BepWebViewController(
@@ -172,33 +170,69 @@ private fun BepHostScreen(
     controller.setRefreshing(uiState.isRefreshing)
   }
 
-  LaunchedEffect(uiState.pullToRefreshEnabled, uiState.isFullscreenAuthActive) {
-    controller.setPullToRefreshEnabled(uiState.pullToRefreshEnabled && !uiState.isFullscreenAuthActive)
+  LaunchedEffect(uiState.pullToRefreshEnabled, uiState.isRazorpayActive, uiState.isFullscreenAuthActive) {
+    controller.setPullToRefreshEnabled(
+      uiState.pullToRefreshEnabled && !uiState.isRazorpayActive && !uiState.isFullscreenAuthActive
+    )
   }
 
-  // Safe back handling: exit fullscreen video first, then WebView history, then exit app
-  BackHandler(enabled = customVideoView != null || controller.canGoBack() || uiState.canGoBack) {
+  val showRecentNews =
+    uiState.isRecentNewsOpen && !uiState.isFullscreenAuthActive && !uiState.isRazorpayActive
+  val showBackButton =
+    (uiState.canGoBack && !uiState.isHomePage) || showRecentNews || uiState.openedFromRecentNews
+
+  val handleBack: () -> Unit = {
     if (customVideoView != null) {
       customVideoView = null
       customViewCallback?.onCustomViewHidden()
       customViewCallback = null
+    } else if (uiState.isRecentNewsOpen) {
+      viewModel.closeRecentNewsToHome()
+    } else if (uiState.isCheckoutTransitionActive) {
+      controller.cancelCheckoutTransitionAndGoBack()
+    } else if (uiState.openedFromRecentNews && controller.isOnRecentNewsEntryArticle()) {
+      viewModel.returnFromArticleToRecentNews()
+    } else if (uiState.openedFromRecentNews && controller.canGoBack()) {
+      controller.goBack()
+    } else if (uiState.openedFromRecentNews) {
+      viewModel.returnFromArticleToRecentNews()
     } else if (controller.canGoBack()) {
       controller.goBack()
     }
   }
 
+  // Safe back handling: exit fullscreen video, Recent News, article-to-news, or WebView history
+  BackHandler(
+    enabled =
+      customVideoView != null ||
+        uiState.isRecentNewsOpen ||
+        uiState.openedFromRecentNews ||
+        controller.canGoBack() ||
+        uiState.canGoBack,
+    onBack = handleBack,
+  )
+
   Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize().background(BepWhite)) {
       if (showTopBar) {
-        // Compact native top bar (owns status bar inset cleanly in navy #1F2937)
+        // Compact native top bar (owns status bar inset cleanly in navy #102a3a)
         BepTopBar(
-          showBackButton = uiState.canGoBack && !uiState.isHomePage,
-          onBackClick = { controller.goBack() },
+          showBackButton = showBackButton,
+          onBackClick = handleBack,
           onLogoClick = { controller.openHomeAndScrollTop() },
-          onPolicyClick = { type -> controller.openPolicyPage(type) },
+          onPolicyClick = { type ->
+            viewModel.closeRecentNewsToHome()
+            controller.openPolicyPage(type)
+          },
           onPrivacyPreferencesClick = { viewModel.showPrivacyPreferences() },
           onAccountSettingsClick = { controller.openAccountOrLoginModal() },
-          onRefreshClick = { controller.reloadCurrentOrHome() },
+          onRefreshClick = {
+            if (uiState.isRecentNewsOpen) {
+              viewModel.refreshRecentNews()
+            } else {
+              controller.reloadCurrentOrHome()
+            }
+          },
         )
       } else {
         // Keep navy status bar inset seamlessly matching the full-screen branded auth hero
@@ -223,7 +257,7 @@ private fun BepHostScreen(
         modifier =
           Modifier.weight(1f)
             .fillMaxWidth()
-            .background(BepWhite)
+            .background(if (uiState.isHomePage || showRecentNews) BepCanvasBg else BepWhite)
             .then(contentInsetModifier)
       ) {
         AndroidView(
@@ -231,7 +265,7 @@ private fun BepHostScreen(
           modifier = Modifier.fillMaxSize().testTag("main_webview_container"),
         )
 
-        if (uiState.progress in 1..99 && uiState.errorState == null) {
+        if (!showRecentNews && uiState.progress in 1..99 && uiState.errorState == null) {
           LinearProgressIndicator(
             progress = { uiState.progress / 100f },
             color = BepTeal,
@@ -244,41 +278,66 @@ private fun BepHostScreen(
           )
         }
 
-        uiState.errorState?.let { errorState ->
-          BepErrorView(
-            errorState = errorState,
-            onRetry = { controller.reloadCurrentOrHome() },
-            onGoHome = { controller.loadHome() },
-            onOpenBrowserCheckout = { failingUrl ->
-              viewModel.showBrowserCheckoutFallback(failingUrl)
+        if (!showRecentNews) {
+          uiState.errorState?.let { errorState ->
+            BepErrorView(
+              errorState = errorState,
+              onRetry = { controller.reloadCurrentOrHome() },
+              onGoHome = { controller.loadHome() },
+              onOpenBrowserCheckout = { failingUrl ->
+                viewModel.showBrowserCheckoutFallback(failingUrl)
+              },
+            )
+          }
+
+          PaymentReturnBanner(
+            visible = uiState.showPaymentReturnBanner && uiState.errorState == null,
+            onRefresh = {
+              viewModel.dismissPaymentReturnBanner()
+              controller.reloadCurrentOrHome()
             },
+            onDismiss = { viewModel.dismissPaymentReturnBanner() },
+            modifier = Modifier.align(Alignment.BottomCenter),
           )
         }
 
-        PaymentReturnBanner(
-          visible = uiState.showPaymentReturnBanner && uiState.errorState == null,
-          onRefresh = {
-            viewModel.dismissPaymentReturnBanner()
-            controller.reloadCurrentOrHome()
-          },
-          onDismiss = { viewModel.dismissPaymentReturnBanner() },
-          modifier = Modifier.align(Alignment.BottomCenter),
+        if (showRecentNews) {
+          RecentNewsScreen(
+            state = uiState.recentNewsState,
+            onArticleClick = { article -> controller.openArticleFromRecentNews(article.url) },
+            onRefresh = { viewModel.refreshRecentNews() },
+            onBackToHome = { controller.openHomeAndScrollTop() },
+          )
+        }
+
+        CheckoutTransitionOverlay(
+          visible =
+            !showRecentNews &&
+              uiState.isCheckoutTransitionActive &&
+              !uiState.isRazorpayActive &&
+              !uiState.isFullscreenAuthActive &&
+              uiState.errorState == null,
         )
       }
 
-      // Accessible native Home / Courses / Account bottom bar (auto-hidden on active tests/checkout & IME)
-      AnimatedVisibility(
-        visible = showBottomNav,
-        enter = slideInVertically { it } + fadeIn(),
-        exit = slideOutVertically { it } + fadeOut(),
-      ) {
+      // Native Home / Recent News / Account bottom bar (root screens only; zero reserved height when hidden)
+      if (showBottomNav) {
         BepBottomNavBar(
           activeTab = uiState.activeTab,
           onSelectTab = { tab ->
             when (tab) {
               BepTab.HOME -> controller.openHomeAndScrollTop()
-              BepTab.COURSES -> controller.openCoursesSection()
-              BepTab.ACCOUNT -> controller.openAccountOrLoginModal()
+              BepTab.RECENT_NEWS -> {
+                if (uiState.isRecentNewsOpen) {
+                  viewModel.refreshRecentNews()
+                } else {
+                  viewModel.openRecentNews()
+                }
+              }
+              BepTab.ACCOUNT -> {
+                viewModel.closeRecentNewsToAccount()
+                controller.openAccountOrLoginModal()
+              }
             }
           },
         )

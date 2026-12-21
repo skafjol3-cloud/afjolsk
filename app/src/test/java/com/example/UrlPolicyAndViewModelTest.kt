@@ -5,9 +5,11 @@ import com.example.security.AppPresentationScript
 import com.example.security.AutoLoginScript
 import com.example.security.UrlPolicy
 import com.example.ui.BepHostViewModel
+import com.example.ui.BepTab
 import com.example.ui.PolicyLinkType
 import com.example.ui.PolicyLinks
 import com.example.ui.WebErrorState
+import com.example.ui.shouldShowBottomNav
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -215,7 +217,7 @@ class UrlPolicyAndViewModelTest {
     assertTrue(vm.uiState.value.isFullscreenAuthActive)
     assertEquals("login", vm.uiState.value.authMode)
 
-    // Razorpay checkout opening immediately exits full-screen auth mode
+    // Razorpay checkout opening immediately exits full-screen auth mode and hides native chrome
     vm.onPresentationApplied(
       session = "signed_out",
       discoveredLinks = PolicyLinks(),
@@ -224,6 +226,18 @@ class UrlPolicyAndViewModelTest {
       razorpayActive = true,
     )
     assertFalse(vm.uiState.value.isFullscreenAuthActive)
+    assertTrue(vm.uiState.value.isRazorpayActive)
+
+    vm.onRazorpayVisibilityChanged(false)
+    assertFalse(vm.uiState.value.isRazorpayActive)
+
+    vm.onRazorpayVisibilityChanged(true)
+    assertTrue(vm.uiState.value.isRazorpayActive)
+    vm.onPageStarted(UrlPolicy.HOME_URL)
+    assertFalse(vm.uiState.value.isRazorpayActive)
+
+    assertTrue(AppPresentationScript.CHECK_RAZORPAY_STATE_JS.contains("razorpay-container"))
+    assertFalse(AppPresentationScript.CHECK_RAZORPAY_STATE_JS.lowercase().contains("document.cookie"))
 
     vm.onSslError("https://www.banglaexampreparation.in/")
     assertTrue(vm.uiState.value.errorState is WebErrorState.SslBlocked)
@@ -418,5 +432,198 @@ class UrlPolicyAndViewModelTest {
     assertEquals(com.example.ui.AuthState.SIGNED_OUT, vm.uiState.value.authState)
     assertEquals(com.example.ui.BepTab.HOME, vm.uiState.value.activeTab)
     assertTrue(vm.uiState.value.isFullscreenAuthActive)
+  }
+
+  @Test
+  fun urlPolicy_isHomePage_normalizesRootVariantsAndRejectsInnerRoutes() {
+    val rootUrls =
+      listOf(
+        "https://www.banglaexampreparation.in/",
+        "https://www.banglaexampreparation.in",
+        "https://banglaexampreparation.in/",
+        "https://www.banglaexampreparation.in/?m=1",
+        "https://banglaexampreparation.in/?m=1#mock-tests",
+        "https://www.banglaexampreparation.in/index.html",
+        "https://www.banglaexampreparation.in/index.html?m=1",
+        "https://www.banglaexampreparation.in/INDEX.HTML",
+        "https://www.banglaexampreparation.in/index.php",
+      )
+    rootUrls.forEach { url ->
+      assertTrue("Expected root Home for $url", UrlPolicy.isHomePage(url))
+    }
+
+    val nonRootUrls =
+      listOf(
+        "https://www.banglaexampreparation.in/p/blog-page_15.html",
+        "https://www.banglaexampreparation.in/p/blog-page_15.html?m=1",
+        "https://www.banglaexampreparation.in/p/norcet-mocktest-2-100-qs-body-font.html",
+        "https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_7.html",
+        "https://www.banglaexampreparation.in/2026/03/dlsa-notice.html",
+        "https://www.banglaexampreparation.in/checkout?course=norcet",
+        "https://www.banglaexampreparation.in/mock-test/attempt/1",
+        "https://www.banglaexampreparation.in/p/privacy-policy.html",
+        "http://www.banglaexampreparation.in/",
+      )
+    nonRootUrls.forEach { url ->
+      assertFalse("Expected non-root for $url", UrlPolicy.isHomePage(url))
+    }
+  }
+
+  @Test
+  fun bottomNavVisibility_showsOnlyOnRootHomeNewsAndAccount_andHidesOnCourseTestArticleAndCheckout() {
+    val vm = BepHostViewModel()
+
+    // Root Home with ?m=1 shows bottom bar
+    vm.onPageStarted("https://www.banglaexampreparation.in/?m=1")
+    vm.onPageFinished("https://www.banglaexampreparation.in/?m=1", canGoBack = false)
+    assertTrue(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Navigating to JENPAS course series hides bottom bar on start, commit, and finish
+    val jenpasCourse = "https://www.banglaexampreparation.in/p/blog-page_15.html?m=1"
+    vm.onPageStarted(jenpasCourse)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+    vm.onPageCommitted(jenpasCourse)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+    vm.onPageFinished(jenpasCourse, canGoBack = true)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Opening NORCET question page keeps bottom bar hidden
+    val norcetQuestion = "https://www.banglaexampreparation.in/p/norcet-mocktest-2-100-qs-body-font.html"
+    vm.onPageStarted(norcetQuestion)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+    vm.onPageFinished(norcetQuestion, canGoBack = true)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Back to course keeps bottom bar hidden
+    vm.onPageStarted(jenpasCourse)
+    vm.onPageCommitted(jenpasCourse)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Back to root Home restores bottom bar
+    vm.onPageStarted("https://www.banglaexampreparation.in/")
+    vm.onPageFinished("https://www.banglaexampreparation.in/", canGoBack = false)
+    assertTrue(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Redirect from root Home to course page in onPageCommitted hides bar immediately
+    vm.onPageCommitted(jenpasCourse)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Back to root Home then signed-in Account root modal keeps bottom bar visible
+    vm.onPageFinished("https://www.banglaexampreparation.in/", canGoBack = false)
+    vm.onPresentationAppliedWithTransition(
+      session = "signed_in",
+      discoveredLinks = PolicyLinks(),
+      authModalOpen = false,
+      authStateRaw = "signed_in",
+      currentUrl = "https://www.banglaexampreparation.in/",
+    )
+    vm.onTabSelected(BepTab.ACCOUNT)
+    assertTrue(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Opening a drill-down article directly from Home hides bottom bar immediately, even if WebView URL hasn't updated
+    vm.onRecentNewsArticleOpened()
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+    vm.closeRecentNewsToHome()
+    assertTrue(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Higher-priority hides always win over root Home
+    vm.onRazorpayVisibilityChanged(true)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+    vm.onRazorpayVisibilityChanged(false)
+    assertTrue(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = true))
+
+    vm.onPageStarted("https://www.banglaexampreparation.in/checkout?course=norcet")
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+
+    // Signed-out fullscreen auth hides bottom bar on root Home
+    vm.onPageFinished("https://www.banglaexampreparation.in/", canGoBack = false)
+    vm.onPresentationAppliedWithTransition(
+      session = "signed_out",
+      discoveredLinks = PolicyLinks(),
+      authModalOpen = true,
+      authMode = "login",
+      authStateRaw = "signed_out",
+      currentUrl = "https://www.banglaexampreparation.in/",
+    )
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+  }
+
+  @Test
+  fun checkoutTransition_armsOnlyForCourseToTestBepPay_expires_andClearsOnBackErrorAuthRedirectAndRazorpay() {
+    var nowMs = 1_000L
+    val vm = BepHostViewModel(clockMs = { nowMs })
+    val courseUrl = "https://www.banglaexampreparation.in/p/blog-page_15.html"
+    val test2PayUrl = "https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay"
+    val test2CleanUrl = "https://www.banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html"
+    val otherCourseUrl = "https://www.banglaexampreparation.in/p/blog-page_329.html"
+
+    // Direct link from Home (not a course page) MUST NOT arm transition
+    assertFalse(vm.onPotentialBepPayNavigation(test2PayUrl, UrlPolicy.HOME_URL))
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
+
+    // Same-page reload or missing #bep-pay MUST NOT arm transition
+    vm.onPageStarted(courseUrl)
+    assertFalse(vm.onPotentialBepPayNavigation(test2CleanUrl, courseUrl))
+    assertFalse(vm.onPotentialBepPayNavigation("$courseUrl#bep-pay", courseUrl))
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
+
+    // Cross-origin mismatch MUST NOT arm transition
+    assertFalse(
+      vm.onPotentialBepPayNavigation(
+        "https://banglaexampreparation.in/p/jenpas-ug-body-font-family-hind_12.html#bep-pay",
+        courseUrl,
+      )
+    )
+
+    // Valid explicit course -> test #bep-pay arms transition and hides bottom nav
+    assertTrue(vm.onPotentialBepPayNavigation(test2PayUrl, courseUrl))
+    assertTrue(vm.uiState.value.isCheckoutTransitionActive)
+    assertFalse(vm.uiState.value.shouldShowBottomNav(isImeVisible = false))
+    assertEquals(
+      "/p/jenpas-ug-body-font-family-hind_12.html",
+      vm.verifiedCheckoutPathFor(test2CleanUrl),
+    )
+
+    // Redirect stripping #bep-pay via replaceState preserves transition on same test path
+    vm.onPageStarted(test2CleanUrl)
+    assertTrue(vm.uiState.value.isCheckoutTransitionActive)
+
+    // Redirect to different test/course clears transition immediately
+    vm.onPageStarted(otherCourseUrl)
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
+    assertEquals("", vm.uiState.value.checkoutTransitionTestPath)
+
+    // Razorpay opening clears transition immediately
+    vm.onPageStarted(courseUrl)
+    assertTrue(vm.onPotentialBepPayNavigation(test2PayUrl, courseUrl))
+    vm.onRazorpayVisibilityChanged(true)
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
+    vm.onRazorpayVisibilityChanged(false)
+
+    // Error / SSL / refresh / explicit JS report clear transition immediately
+    vm.onPageStarted(courseUrl)
+    assertTrue(vm.onPotentialBepPayNavigation(test2PayUrl, courseUrl))
+    vm.onCheckoutTransitionReported(active = false, reason = "error_restored", currentUrl = test2CleanUrl)
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
+
+    vm.onPageStarted(courseUrl)
+    assertTrue(vm.onPotentialBepPayNavigation(test2PayUrl, courseUrl))
+    vm.onMainFrameError(test2CleanUrl, isOffline = true)
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
+
+    // Direct link reported by JS clears transition immediately
+    vm.onPageStarted(courseUrl)
+    assertTrue(vm.onPotentialBepPayNavigation(test2PayUrl, courseUrl))
+    vm.onCheckoutTransitionReported(active = false, reason = "direct_link", currentUrl = test2CleanUrl)
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
+
+    // TTL expiry clears transition automatically
+    vm.onPageStarted(courseUrl)
+    assertTrue(vm.onPotentialBepPayNavigation(test2PayUrl, courseUrl))
+    nowMs += 13_000L
+    assertEquals(null, vm.verifiedCheckoutPathFor(test2CleanUrl))
+    assertFalse(vm.uiState.value.isCheckoutTransitionActive)
   }
 }

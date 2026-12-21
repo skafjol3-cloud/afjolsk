@@ -1,0 +1,46 @@
+name: Build Signed AAB
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK platform
+        run: |
+          set +e
+          export SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER=$(command -v sdkmanager)
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1
+          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0"
+          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+            echo "Platform 37 not available, falling back to 36"
+            "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+            sed -i 's/release(37)/release(36)/; s/targetSdk = 37/targetSdk = 36/' app/build.gradle.kts
+          fi
+      - name: Decode upload keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+      - name: Build signed release AAB
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew bundleRelease --stacktrace
+      - name: Verify signature
+        run: |
+          ls -lh app/build/outputs/bundle/release/
+          keytool -printcert -jarfile app/build/outputs/bundle/release/*.aab | head -20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BanglaExamPreparation-release-aab
+          path: app/build/outputs/bundle/release/*.aab
